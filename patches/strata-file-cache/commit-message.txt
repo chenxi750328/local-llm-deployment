@@ -1,0 +1,36 @@
+feat(conversation): park KV snapshots on an NVMe file arena
+
+Alternating long conversations could not park a snapshot at all, so every
+switch recomputed the whole prefix (255K tokens, 130s+).  The blocker was that
+a parked image was heap memory and could not be evicted, so it only fit if the
+resident expert arena gave RAM back (STRATA_RESIDENT_HEADROOM_GIB=12).  That
+cost ~4.6 GiB of experts and dropped cold prefill from 1382 to 685 tok/s.
+
+Back the images with a mapped file instead, so the kernel can write them back
+and drop them without touching the experts:
+
+- ConversationArena: a bounded carve on an unlinked file.  4096-byte
+  granularity, first-fit with free-list coalescing, FALLOC_FL_PUNCH_HOLE on
+  release (drops whatever has not been written back yet), and a statvfs check
+  at open time -- a mapping whose pages cannot be written back faults on
+  restore, which is worse than refusing to park.
+- ConversationBuffer: a MappedSegment backend that carves from the arena and
+  falls back to operator new when no arena is open, preserving the buffer
+  invariants (zero-cost append, non-relocating addresses, deep copy).
+- generate.cpp: --conversation-cache-file opens the arena and switches the
+  parking admission check from MemAvailable to free disk.
+
+Measured, two 254K lanes with 2983/2983 lendable slots (22.75 GiB) resident:
+cold prefill 1933-2017 tok/s, every switch reuses cache_n=255.4K and reads 33
+tokens, restores in 2.4-2.8s, evictions 0, 0 blob reads from the file.  Three
+lanes hold 1914-2013 tok/s with 6/6 restores in 2.75-3.44s and 0 evictions.
+
+Parking spends disk writes: a two-lane cycle writes 7.4-8.3 GiB, because with
+the experts resident the kernel cannot keep the images dirty and must write
+them back to reclaim the RAM.  Raising the dirty thresholds moved 8.26 to
+7.44 GiB, so the cost follows the RAM, not the flush policy.
+
+Tests: conversation_arena_test 6212, conversation_cache_test 4175,
+conversation_memory_test 23, conversation_validation_test 972 (host-only),
+conversation_snapshot_test 1889 checks passed; conversation_transfer_test
+exits 0.

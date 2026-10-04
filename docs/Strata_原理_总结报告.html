@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Strata 原理总结报告 —— 用 24GB 显存跑 24576 个专家</title>
+<style>
+  :root{
+    --ink:#1b2430; --muted:#5b6675; --paper:#f6f1e8; --card:#fffdf8;
+    --line:#d8cfc0; --navy:#1f3d5c; --blue:#2b6cb0; --rust:#c05621;
+    --teal:#0d7377; --ok:#276749; --warn:#975a16; --slot:#edf2f7;
+  }
+  *{box-sizing:border-box;}
+  html{scroll-behavior:smooth;}
+  body{
+    margin:0;color:var(--ink);background:var(--paper);
+    font:17px/1.78 "Microsoft YaHei","PingFang SC","Noto Sans SC","Segoe UI",sans-serif;
+  }
+  .wrap{max-width:1060px;margin:0 auto;padding:0 28px 90px;}
+  header.hero{padding:56px 0 26px;border-bottom:1px solid var(--line);}
+  .kicker{letter-spacing:.2em;font-size:12px;color:var(--rust);text-transform:uppercase;}
+  h1{font-size:clamp(1.8rem,4vw,2.6rem);line-height:1.24;color:var(--navy);margin:10px 0 12px;}
+  .lede{color:var(--muted);font-size:1.06rem;max-width:48em;}
+  .provenance{
+    margin-top:18px;padding:12px 16px;border-left:4px solid var(--warn);
+    background:#fff8ec;color:#6b4b12;font-size:.92rem;border-radius:0 8px 8px 0;
+  }
+  nav.toc{
+    position:sticky;top:0;z-index:8;background:rgba(246,241,232,.95);
+    backdrop-filter:blur(8px);border-bottom:1px solid var(--line);
+    margin:0 -28px;padding:10px 28px;display:flex;gap:16px;flex-wrap:wrap;font-size:.9rem;
+  }
+  nav.toc a{color:var(--blue);text-decoration:none;}
+  nav.toc a:hover{text-decoration:underline;}
+  section{margin-top:44px;}
+  h2{font-size:1.42rem;color:var(--navy);border-bottom:2px solid var(--line);padding-bottom:8px;margin:0 0 16px;}
+  h3{font-size:1.08rem;color:var(--teal);margin:26px 0 8px;}
+  p{margin:12px 0;}
+  ul,ol{margin:12px 0;padding-left:22px;}
+  li{margin:6px 0;}
+  code{background:var(--slot);padding:1px 6px;border-radius:4px;font-size:.92em;
+       font-family:"Cascadia Mono",Consolas,"SFMono-Regular",monospace;}
+  pre{background:#12212e;color:#dbe7f0;padding:14px 16px;border-radius:10px;overflow:auto;
+      font-size:.88rem;line-height:1.6;}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px 20px;
+        box-shadow:0 1px 0 rgba(0,0,0,.02);}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px;margin:16px 0;}
+  .stat{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px;}
+  .stat b{display:block;font-size:1.5rem;color:var(--navy);line-height:1.2;}
+  .stat span{color:var(--muted);font-size:.86rem;}
+  table{width:100%;border-collapse:collapse;margin:16px 0;background:var(--card);
+        border:1px solid var(--line);border-radius:10px;overflow:hidden;font-size:.94rem;}
+  th,td{padding:10px 12px;text-align:left;border-bottom:1px solid var(--line);}
+  th{background:#efe7d9;color:var(--navy);font-weight:600;}
+  tr:last-child td{border-bottom:none;}
+  td.num,th.num{text-align:right;font-variant-numeric:tabular-nums;}
+  .pill{display:inline-block;padding:2px 10px;border-radius:999px;font-size:.78rem;
+        background:var(--slot);color:var(--navy);border:1px solid var(--line);}
+  .pill.ok{background:#e6f4ea;color:var(--ok);border-color:#b7e0c4;}
+  .pill.warn{background:#fdf3e3;color:var(--warn);border-color:#e8d3ad;}
+  .note{color:var(--muted);font-size:.9rem;}
+  footer{margin-top:56px;padding-top:18px;border-top:1px solid var(--line);color:var(--muted);font-size:.88rem;}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="hero">
+  <div class="kicker">本机推理引擎 · 技术总结</div>
+  <h1>Strata 原理总结报告<br>——用 24GB 显存跑 24576 个专家</h1>
+  <p class="lede">
+    本机部署的 <b>Qwen3.8-Flash-Next</b> 是一个 48 层 × 每层 512 专家的大 MoE 模型。
+    Strata 是专为它写的推理引擎，核心问题是：<b>显存装不下全部专家，怎么还能跑出可用的速度？</b>
+    本报告梳理它的分层存储、专家缓存、CPU 旁路、KV 流式与视觉子系统，并给出本机实测数据，
+    最后解释它为什么刻意做成「单序列」。
+  </p>
+  <div class="provenance">
+    <b>成稿说明：</b>按项目约定，中文长文应由 Kimi 子代理成稿；本次 Kimi 额度已满（提示 10/8 重置），
+    故本稿由本机 Agent 直接产出。数字全部来自源码/日志/本机实测，建议额度恢复后再请 Kimi 润色文字。
+  </div>
+</header>
+
+<nav class="toc">
+  <a href="#s1">① 问题背景</a>
+  <a href="#s2">② 三层存储与专家缓存</a>
+  <a href="#s3">③ CPU 旁路</a>
+  <a href="#s4">④ KV 流式</a>
+  <a href="#s5">⑤ 投机解码与 MTP</a>
+  <a href="#s6">⑥ 视觉子系统</a>
+  <a href="#s7">⑦ 实测数据</a>
+  <a href="#s8">⑧ 为何单序列</a>
+  <a href="#s9">⑨ 局限与适用</a>
+</nav>
+
+<section id="s1">
+  <h2>① 问题背景：MoE 是内存带宽瓶颈</h2>
+  <p>
+    MoE（混合专家）模型把每层的 FFN 拆成很多个专家，每个 token 只激活其中少数几个。
+    本机这个模型是 <b>48 层 × 512 专家 = 24576 个专家</b>，训练上下文 <b>262144（256K）</b>，
+    量化格式 <b>Q2_0（GSQ-RCO）</b>，单个专家的参数块约 <b>1.318 MiB</b>。
+  </p>
+  <p>
+    它带来一个矛盾：
+  </p>
+  <ul>
+    <li><b>算术量不大</b>——每个 token 只算命中的专家，所以算力不是瓶颈；</li>
+    <li><b>访存量巨大</b>——权重总量远超 24 GB 显存，必须把大部分专家放在显存之外。</li>
+  </ul>
+  <p>
+    但 MoE 有一个可被利用的性质：<b>路由有时间局部性</b>——少数「热点专家」会被反复选中。
+    于是策略就很自然：<b>热专家留在显存、冷专家下沉到内存/SSD，用 CPU 顶上</b>。Strata 的全部设计都围绕这一条。
+  </p>
+</section>
+
+<section id="s2">
+  <h2>② 三层存储与专家缓存</h2>
+  <p>Strata 把 24576 个专家按「访问热度」分三层放置：</p>
+  <div class="grid">
+    <div class="stat"><b>12.73 GiB</b><span>第一层 · 显存专家缓存（<code>--expert-cache 9890</code> → 9890 个槽）</span></div>
+    <div class="stat"><b>≈18.9 GiB</b><span>第二层 · pinned 主机内存常驻专家（<code>--resident-experts</code>，页锁定，不被换页）</span></div>
+    <div class="stat"><b>SSD mmap</b><span>第三层 · 兜底（<code>--mmap-experts</code>），带 keepalive 保持盘唤醒</span></div>
+  </div>
+  <p>
+    显存里放哪些专家不是随便挑的：引擎读取 <code>expert-profile.bin</code>
+    （24576 条按热度排序的 paired 列表，日志：<code>24576 ranked pairs, built for 24576 slots</code>）来预热缓存。
+  </p>
+  <h3>一次前向的路由</h3>
+  <ol>
+    <li>token 路由到若干专家；</li>
+    <li><b>命中显存缓存</b> → 走 GPU kernel <code>moe_hit_grouped_s2</code>；</li>
+    <li><b>未命中</b> → 交 <b>CPU 线程池</b>在 pinned 内存上计算，与 GPU 计算 <b>重叠（overlap）</b>。</li>
+  </ol>
+  <p class="note">
+    第二层用「页锁定（pinned）」不是细节洁癖：pinned 内存不会被换页，也不允许被 OS 收回，
+    所以 18.9 GiB 常驻专家能稳定待命；代价是这块内存对系统「不可回收」，机器会显得内存很紧。
+  </p>
+</section>
+
+<section id="s3">
+  <h2>③ CPU 旁路：把 miss 的专家算起来</h2>
+  <p>
+    未命中的专家交给主机 CPU 计算，是 Strata 能与 GPU 重叠的关键。它的调参有两个要点：
+  </p>
+  <ul>
+    <li><code>--pool-workers 7</code>：专家线程数；</li>
+    <li><code>--pool-affinity auto</code>：<b>绑到大核（P-core）</b>。这是最关键的一项。</li>
+  </ul>
+  <p>
+    反面教训：默认的 <code>--pool-affinity all</code> 会把 CPU 专家线程铺到小核（E-core）上，
+    decode 直接掉到 <b>6–8 tok/s</b>；改成 <code>auto</code> 后同机 decode 升到 <b>67–88 tok/s</b>，
+    prefill 从 <b>350 → 2666 tok/s</b>。同一个模型，只改亲和性一项，解码快了 2–10 倍。
+  </p>
+  <p>
+    硬件侧还有两个约束：本机 CPU <b>无 AVX-512</b>，专家 kernel 跑的是 <b>AVX-2</b>（对 i-quant 的 gate/up 行做多 token）；
+    GPU↔内存通道 PCIe 实测 <b>21.7 GB/s</b>（引擎里 <code>pcie_frac 0.55</code>）。
+  </p>
+</section>
+
+<section id="s4">
+  <h2>④ KV 流式：长上下文几乎不吃显存</h2>
+  <p>
+    常规认知里，上下文越长，KV Cache 越吃显存。Strata 用 <code>--kv-resident 32768</code> 打破了这一点：
+    每层<b>只在显存里留 32768 个 cell 的 KV 窗口</b>，其余 KV（int8）流式存放在 pinned 主机内存。
+  </p>
+  <pre>KV streaming: 32768 of 262144 cells per QSA layer in VRAM,
+the K/V in 3.09 GiB of pinned RAM</pre>
+  <p>
+    于是到 256K 上下文时，显存占用相比 64K <b>几乎不涨</b>，甚至比 64K 非流式更省——
+    省下的显存被让给了专家缓存。这也顺手回答了「为什么能把上下文从 64K 拉到 256K 而显存不爆」。
+  </p>
+  <p class="note">
+    另外，模型训练长度本身就是 262144，所以 256K 以内<b>不需要 RoPE 扩展、无质量风险</b>；
+    再往上（384K/512K）引擎会自动上 yarn（<code>rope-scale = 目标 / 262144</code>），但性能会崩（见 ⑦）。
+  </p>
+</section>
+
+<section id="s5">
+  <h2>⑤ 投机解码与 MTP</h2>
+  <p>
+    Strata 用投机解码（speculative decoding）换吞吐：<code>--spec 4 --spec-min-p 0.5</code>，
+    即一次猜 4 个 token。草稿层用的是 <b>MTP（multi-token prediction）</b>，单独加载进显存：
+  </p>
+  <pre>strata mtp: draft layer loaded, 835 MiB of VRAM (experts 675, dense 111),
+files read in 0.39 s (2003 MiB/s)</pre>
+  <p>
+    也就是说，除了专家缓存和 KV 窗口，显存里还要留出约 <b>0.84 GiB</b> 给 MTP 草稿层。
+    投机接受率由 <code>--spec-min-p</code> 控制，低于阈值的猜测被丢弃。
+  </p>
+</section>
+
+<section id="s6">
+  <h2>⑥ 视觉子系统（多模态）</h2>
+  <p>
+    多模态<b>不是一个开关，而是一个独立进程</b>。Strata 把视觉编码拆成了单独的可执行文件：
+  </p>
+  <table>
+    <thead><tr><th>组件</th><th>说明</th></tr></thead>
+    <tbody>
+      <tr><td><code>strata-vision</code></td><td>独立二进制，CUDA sm_89 编译（约 206 MB）</td></tr>
+      <tr><td><code>mmproj-...-BF16.gguf</code></td><td>多模态投影权重（865 MB）</td></tr>
+      <tr><td>引擎参数</td><td>主引擎需开 <code>--vision</code>，并预留 <code>--vram-reserve-mib 700</code></td></tr>
+    </tbody>
+  </table>
+  <p>
+    流程是：图片先被视觉编码器转成<b>嵌入向量</b>，再<b>作为伪 token 插进 prompt</b>，最后交给主引擎。
+    换句话说，主引擎本身不认识「图」，它只看到一个被替换过的 token 序列——这也是为什么它能沿用同一套 MoE/缓存机制。
+  </p>
+  <p>
+    对外声明上，<code>/v1/models</code> 会如实上报能力：
+  </p>
+  <pre>{"id":"qwen3.8-flash-next-q2_0","meta":{"n_ctx":262144},
+ "architecture":{"input_modalities":["text","image"],"output_modalities":["text"]}}</pre>
+  <p class="note">
+    注意：问模型「你支持多模态吗」，它多半会绕圈——<b>模型自述不可信</b>，能力要以运行时自报 + 真发图实测为准。
+  </p>
+</section>
+
+<section id="s7">
+  <h2>⑦ 本机实测数据</h2>
+  <p>环境：WSL2 · RTX 4090 24GB · Q2_0 · <code>--pool-workers 7 --pool-affinity auto</code>。</p>
+
+  <h3>上下文扫描（早期实测，当时专家槽更宽松）</h3>
+  <table>
+    <thead>
+      <tr><th>上下文</th><th>KV 窗口 / RAM</th><th class="num">专家显存</th><th class="num">decode (tok/s)</th><th class="num">prefill (tok/s)</th><th class="num">WSL 内存</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>64K 非流式</td><td>—</td><td class="num">16.21 GiB</td><td class="num">80–118</td><td class="num">~2400</td><td class="num">24G</td></tr>
+      <tr><td>128K 流式</td><td>32K / 1.55 GiB</td><td class="num">16.68 GiB</td><td class="num">130–137</td><td class="num">2338</td><td class="num">26G</td></tr>
+      <tr><td><b>256K 流式</b></td><td>32K / 3.09 GiB</td><td class="num">16.45 GiB</td><td class="num">110–137</td><td class="num">2116</td><td class="num">29G</td></tr>
+      <tr><td>512K 流式（yarn×2）</td><td>32K / 6.19 GiB</td><td class="num">16.01 GiB</td><td class="num">120–133</td><td class="num">557</td><td class="num">28G</td></tr>
+    </tbody>
+  </table>
+  <p>
+    <b>结论：256K 是甜点</b>——正好是原生训练长度、几乎不掉速；512K 的 prefill 崩到 1/4，长提示词的 Agent 场景不可用。
+    后来为给其他项目腾显存，把 <code>--expert-cache</code> 收到 <b>9890 槽 = 12.73 GiB</b>，省下 2.7–3.2 GB。
+  </p>
+
+  <h3>当前运行配置（今日实测）</h3>
+  <div class="grid">
+    <div class="stat"><b>20979 MiB</b><span>显存占用 / 3160 MiB 空闲</span></div>
+    <div class="stat"><b>262144</b><span>上下文（n_ctx）</span></div>
+    <div class="stat"><b>12.73 GiB</b><span>专家缓存（9890 槽）</span></div>
+    <div class="stat"><b>3.09 GiB</b><span>KV 流式占用（pinned RAM）</span></div>
+  </div>
+  <p>功能验证：</p>
+  <ul>
+    <li>文字：中文回复正常。</li>
+    <li>视觉：真发一张纯红 64×64 PNG → 模型答「<b>这张图是红色。</b>」<span class="pill ok">多模态可用</span></li>
+  </ul>
+
+  <h3>并发实测（同一 prompt，同时发 N 个请求）</h3>
+  <table>
+    <thead><tr><th class="num">并发 N</th><th class="num">墙钟</th><th class="num">聚合吞吐</th><th>单路 decode</th></tr></thead>
+    <tbody>
+      <tr><td class="num">1</td><td class="num">2.88s</td><td class="num">55.6 tok/s</td><td>74.7</td></tr>
+      <tr><td class="num">2</td><td class="num">6.16s</td><td class="num">51.9 tok/s</td><td>93.9 ~ 113.3</td></tr>
+      <tr><td class="num">4</td><td class="num">5.56s</td><td class="num">115.1 tok/s</td><td>109.5 ~ 126.3</td></tr>
+      <tr><td class="num">8</td><td class="num">10.93s</td><td class="num">117.1 tok/s</td><td>114.5 ~ 130.1</td></tr>
+    </tbody>
+  </table>
+  <p>
+    全程 <code>/v1/status</code> 都报 <code>concurrency = {serving:1, requested:1}</code>。
+    墙钟随请求数<b>近似线性增长</b>，聚合吞吐被锁在 <b>~115–120 tok/s</b>——
+    这是典型的<b>串行 FIFO</b>：加并发只是排队，不提升总吞吐。
+  </p>
+</section>
+
+<section id="s8">
+  <h2>⑧ 为什么它不支持多 np 并发</h2>
+  <p>
+    这不是「没做完」，而是<b>架构取向</b>。
+  </p>
+  <ul>
+    <li>引擎围绕<b>单个常驻序列会话</b>设计：一条有状态的执行流，<code>serve/server.py</code> 用全局锁串行化请求，只有一个槽 <code>id: 0</code>。</li>
+    <li>要做真正的并发，需要<b>连续批处理（continuous batching）+ 多槽 KV 管理器 + 动态 batch 调度</b>——这些都没实现。</li>
+    <li>所谓「多会话」只是<b>停放</b>：官方文档 <code>docs/DETAILS.md</code>（578–582 行）写的
+      <code>--conversation-cache-mib 8192 --conversation-cache-slots 4</code>
+      最多停放 4 个会话、用于保留 controller/worker 历史，但原文明确
+      「<b>it does not execute requests concurrently</b>」。</li>
+    <li>另有 prompt cache（<code>--prompt-cache</code> 等，每 16K token 一个 checkpoint），用来复用重复的前缀，同样不增加并发。</li>
+  </ul>
+  <p>
+    一句话：它把全部复杂度预算花在「<b>单序列的显存/带宽利用</b>」上，换来单请求的极致效率；
+    代价就是不适合多用户、多 agent 的并行吞吐场景。
+  </p>
+</section>
+
+<section id="s9">
+  <h2>⑨ 局限与适用场景</h2>
+  <h3>局限</h3>
+  <ul>
+    <li><b>单序列</b>：无并发吞吐，多 agent 会互相排队。</li>
+    <li><b>吃主机内存</b>：pinned 常驻专家约 18.9 GiB 不可回收，WSL 里运行时 available 只剩约 2 GB。</li>
+    <li><b>与 27B 互斥</b>：24 GB 显存放不下「27B 稠密 + Strata MoE」，必须二选一（本机用 <code>llm-switch</code> 一键切换）。</li>
+    <li><b>512K 不可用</b>：prefill 崩到 557 tok/s。</li>
+  </ul>
+  <h3>适用的场景</h3>
+  <ul>
+    <li>单会话长上下文任务：大文档理解、长提示词 Agent、代码库问答。</li>
+    <li>需要 256K 上下文 + 视觉、且能接受单路串行的本机部署。</li>
+    <li>显存有限但主机内存/MoE 结构可被利用的实验平台。</li>
+  </ul>
+
+  <div class="card">
+    <b>一句话总结：</b>
+    Strata 用「显存专家缓存 + pinned 常驻内存 + SSD 兜底 + CPU 旁路 + KV 流式」这套分层，
+    把一个 24GB 显存装不下的 24576 专家大 MoE 拉到了可用速度；
+    它用<b>放弃并发</b>换来了单序列的极致效率——这就是它「单序列」的由来。
+  </div>
+</section>
+
+<footer>
+  数据来源：本机 <code>strata-q2_0.json</code> / 引擎日志、<code>docs/DETAILS.md</code>、
+  <code>strata_vision_probe.py</code>、<code>strata_concurrency.py</code> 实测，以及
+  <code>C:\Users\chenx\.wslconfig</code>。生成时间 2026-10-04。
+</footer>
+
+</div>
+</body>
+</html>

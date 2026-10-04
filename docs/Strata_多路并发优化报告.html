@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Strata 多路并发优化报告 · KV 快照落 NVMe 文件 arena</title>
+<style>
+  :root {
+    --ink: #1c1e21; --muted: #5c6672; --line: #e3e7ec; --bg: #fbfcfd;
+    --accent: #1b6ef3; --good: #12855a; --warn: #b4690e; --bad: #c0392b;
+    --code: #f4f6f8;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 0 20px 80px; background: var(--bg); color: var(--ink);
+    font: 16px/1.75 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  main { max-width: 900px; margin: 0 auto; }
+  header { padding: 56px 0 28px; border-bottom: 2px solid var(--ink); }
+  h1 { font-size: 30px; line-height: 1.35; margin: 0 0 14px; letter-spacing: -.3px; }
+  .meta { color: var(--muted); font-size: 14px; line-height: 2; }
+  .meta b { color: var(--ink); font-weight: 600; }
+  h2 { font-size: 22px; margin: 52px 0 6px; padding-top: 22px; border-top: 1px solid var(--line); letter-spacing: -.2px; }
+  h2 .num { color: var(--accent); font-weight: 700; margin-right: 8px; }
+  h3 { font-size: 17px; margin: 30px 0 8px; }
+  p { margin: 12px 0; }
+  ul, ol { padding-left: 22px; }
+  li { margin: 7px 0; }
+  code { background: var(--code); padding: 1.5px 6px; border-radius: 4px;
+         font: 13.5px/1.6 "SFMono-Regular", Consolas, "Liberation Mono", monospace; }
+  pre { background: #1e2227; color: #dfe6ee; padding: 16px 18px; border-radius: 8px;
+        overflow-x: auto; font: 12.5px/1.65 "SFMono-Regular", Consolas, monospace; }
+  pre code { background: none; padding: 0; color: inherit; font-size: inherit; }
+  table { border-collapse: collapse; width: 100%; margin: 18px 0; font-size: 14.5px; }
+  th, td { border: 1px solid var(--line); padding: 9px 12px; text-align: left; vertical-align: top; }
+  th { background: #eef2f7; font-weight: 600; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .box { border-left: 4px solid var(--accent); background: #f0f6ff;
+         padding: 14px 18px; margin: 20px 0; border-radius: 0 6px 6px 0; }
+  .box.warn { border-color: var(--warn); background: #fff8ec; }
+  .box.bad  { border-color: var(--bad);  background: #fdf1f0; }
+  .box.good { border-color: var(--good); background: #effaf4; }
+  .box p:first-child { margin-top: 0; }
+  .box p:last-child { margin-bottom: 0; }
+  .tag { display: inline-block; font-size: 12px; font-weight: 600; padding: 2px 8px;
+         border-radius: 10px; vertical-align: 1px; }
+  .tag.ok { background: #d9f2e6; color: #0d6b48; }
+  .tag.no { background: #fadbd8; color: #96281b; }
+  .chart { margin: 22px 0; }
+  .row { display: flex; align-items: center; gap: 12px; margin: 9px 0; font-size: 14px; }
+  .row .lbl { width: 210px; flex: none; color: var(--muted); }
+  /* The track is the common scale: both bars' percentages resolve against it,
+     so the drawn ratio equals the data ratio (flex shrink must not distort it). */
+  .row .track { flex: 1 1 auto; display: block; height: 22px; border-radius: 4px;
+                background: #eaeef3; overflow: hidden; }
+  .row .bar { display: block; height: 22px; border-radius: 4px; background: var(--accent); min-width: 2px; }
+  .row .bar.dim { background: #9fb0c2; }
+  .row .val { font-variant-numeric: tabular-nums; font-weight: 600; min-width: 92px; flex: none; }
+  footer { margin-top: 60px; padding-top: 20px; border-top: 1px solid var(--line);
+           color: var(--muted); font-size: 13.5px; }
+  .toc { background: #fff; border: 1px solid var(--line); border-radius: 8px;
+         padding: 16px 22px; margin: 26px 0; font-size: 14.5px; }
+  .toc ol { margin: 6px 0 0; }
+  .toc a { color: var(--accent); text-decoration: none; }
+  .toc a:hover { text-decoration: underline; }
+</style>
+</head>
+<body>
+<main>
+
+<header>
+  <h1>Strata 多路并发优化报告<br><span style="font-size:20px;color:var(--muted);font-weight:400">KV 快照落 NVMe 文件 arena，专家全驻留、切换命中 100%</span></h1>
+  <div class="meta">
+    <div><b>日期</b>　2026-10-04</div>
+    <div><b>对象</b>　Strata / Qwen3.8-Flash-Next-Q2_0，256K 上下文，RTX 4090 + 36&nbsp;GiB RAM</div>
+    <div><b>目标</b>　多路长会话交替时，KV 快照停放不再牺牲专家驻留；切换 100% 前缀命中、秒级恢复、预填充 &gt;1800&nbsp;tok/s</div>
+    <div><b>结论</b>　<span class="tag ok">达成</span>　2 路 / 3 路 254K token 实测全中，0 驱逐，预填充 1914–2017&nbsp;tok/s</div>
+    <div><b>成稿说明</b>　按项目约定，给人读的中文长文应由 Kimi 子代理成稿；本次 Kimi 额度未恢复（<code>kimi-k3-max</code> 不可用），本报告由本机 Agent 直出。</div>
+  </div>
+</header>
+
+<div class="toc">
+  <b>目录</b>
+  <ol>
+    <li><a href="#s1">摘要</a></li>
+    <li><a href="#s2">问题：为什么切换一次要重算 25 万个 token</a></li>
+    <li><a href="#s3">三条走不通的路</a></li>
+    <li><a href="#s4">方案：把快照从 RAM 搬到 NVMe 文件 arena</a></li>
+    <li><a href="#s5">实测结果</a></li>
+    <li><a href="#s6">代价与边界</a></li>
+    <li><a href="#s7">验证与交付</a></li>
+    <li><a href="#s8">踩过的坑与教训</a></li>
+    <li><a href="#s9">附录：如何自己复核</a></li>
+  </ol>
+</div>
+
+<h2 id="s1"><span class="num">1</span>摘要</h2>
+
+<p>问题一句话：<b>两台「长会话」交替时，引擎只有一间「客厅」，谁进来谁把对方的书全扔了</b>。第二次回到原来那路会话，前缀已经不在，只能从头重算 25 万个 token，一轮 130–150 秒。</p>
+
+<p>根因不在专家缓存，而在<b>快照停放（parking）被准入闸门拒掉</b>：快照原本只能停在 RAM 里，而 RAM 已被 22.75&nbsp;GiB 的常驻专家吃满。要停放就得让专家让位；不让位就停不进去。</p>
+
+<p>这次的做法是把快照从 RAM 搬到 <b>NVMe 上的文件映射 arena</b>（未链接文件 + <code>mmap</code>）。快照从此不跟专家抢内存，于是<b>专家驻留可以守满</b>，<code>STRATA_RESIDENT_HEADROOM_GIB</code> 从 12 回调到 4。</p>
+
+<table>
+  <tr><th>指标</th><th>优化前</th><th>优化后</th></tr>
+  <tr><td>切换一次 254K 会话</td><td>重算 255,519 token，约 <b>130 秒</b></td><td>恢复快照，<b>2.4–2.8 秒</b>，另读 33 token</td></tr>
+  <tr><td>前缀 KV 命中所占比例</td><td class="num">0%</td><td class="num"><b>100%</b>（<code>cache_n</code> ≈ 255.4k）</td></tr>
+  <tr><td>专家驻留</td><td>被迫让位（headroom 12，少留 4.57&nbsp;GiB）</td><td><b>2983/2983 槽，22.75&nbsp;GiB</b>几乎全留</td></tr>
+  <tr><td>冷预填充</td><td>685&nbsp;tok/s（让位后）</td><td><b>1914–2017&nbsp;tok/s</b></td></tr>
+  <tr><td>快照被驱逐</td><td>—</td><td><b>0 次</b></td></tr>
+  <tr><td>并发路数</td><td>2 路（再多就溢出）</td><td><b>3 路</b>（16&nbsp;GiB 停放预算的边界）</td></tr>
+</table>
+
+<div class="box good">
+  <p><b>一句话结论：</b>用「停放时写盘」换「切换时重算」，代价约 2&nbsp;GiB 写入／次换道，换来 1 次换道从 130 秒降到 2.5 秒 —— 约 50 倍。</p>
+</div>
+
+<h2 id="s2"><span class="num">2</span>问题：为什么切换一次要重算 25 万个 token</h2>
+
+<p>现象是 DSH 起了子代理之后，主会话与子代理交替发请求，<code>/v1/status</code> 里的 <code>cache_n</code>（本轮有多少 token 复用了已有 KV）恒为 <b>0</b>，整段 8–11 万 token 的提示词每一轮都重读一遍。</p>
+
+<p>把因果链拆开是这样的：</p>
+
+<ol>
+  <li><b>引擎只有一条常驻序列。</b> <code>serve/server.py</code> 用一把全局 FIFO 锁串行处理请求，<code>concurrency.serving</code> 恒为 1。这是架构取向，不是没做完。</li>
+  <li><b>多路交替时互相顶掉。</b> 甲会话进来，引擎把 KV 切到甲；乙会话进来，再切到乙。等甲回来，它那 25 万 token 的前缀已经不在了。</li>
+  <li><b>唯一的出路是「停放」。</b> 换道前把当前会话的 KV 快照存到别处，下次直接恢复。引擎为此提供了 <code>--conversation-cache-mib</code>（停放预算）。</li>
+  <li><b>但停放要过物理内存准入闸门。</b> 引擎对停放快照的准入<b>只认 <code>MemAvailable</code>，故意不算 swap</b>。理由写在代码注释里：停放快照是「热缓存」，如果它立刻被换出、或者逼着内核把专家 arena 换出去，就等于退化成老毛病。</li>
+  <li><b>而 RAM 已经被专家占满了。</b> <code>--resident-experts</code> 把 22.75&nbsp;GiB 的专家常驻在 RAM 里，物理余量只剩 2&nbsp;GiB 出头。一块 254K 会话的快照约 4.7–5.1&nbsp;GiB，<b>根本放不下</b>。</li>
+  <li><b>于是准入直接被拒</b>，日志原话：
+    <pre><code>conversation cache: skip parking (physical RAM admission; need 4513 MiB plus 512 MiB floor)</code></pre>
+    停放没发生 → 缓存命中归 0 → 每轮重算 255K 前缀 → 130 秒往上。</li>
+</ol>
+
+<div class="box">
+  <p><b>关键认知：<code>cache_n=0</code> 不是专家缓存出问题。</b>专家缓存命中率一直是正常的（89–94%）。「命中 0」指的是<b>会话 KV 前缀</b>没命中，两者是完全不同的两层缓存，排查时别搞混。</p>
+</div>
+
+<h2 id="s3"><span class="num">3</span>三条走不通的路</h2>
+
+<h3>路一：把余量调大，让专家让位（旧方案）</h3>
+<p>把 <code>STRATA_RESIDENT_HEADROOM_GIB</code> 从 4 调到 12，专家 arena 从 22.67&nbsp;GiB 缩到 14.34&nbsp;GiB，物理余量腾到 11.3&nbsp;GiB，2 路 230K 确实停得下了。</p>
+<p><b>代价是预填充被拖垮</b>：让出的那 4.57&nbsp;GiB 专家不再常驻，改走 OS 文件缓存从 NVMe 读，冷预填充从 1382&nbsp;tok/s 掉到 <b>685&nbsp;tok/s</b>。<span class="tag no">不可接受</span></p>
+
+<h3>路二：用 swap 当停放空间</h3>
+<p>有人会想，既然有 24&nbsp;GiB swap，为什么不算进去？<b>引擎是故意的</b>。停放快照如果落到 swap，恢复时要先把专家页换回来，正好把「专家常驻」这个立身之本毁掉。这条路被设计上堵死。</p>
+
+<h3>路三：缩小缓存 / 限制上下文</h3>
+<p>不解决根本问题，只是把重算的量变小。25 万 token 的会话缩到 6.4 万，等于放弃 256K 这个卖点。</p>
+
+<div class="box warn">
+  <p><b>三条路的共同死结</b>：都把「快照」和「专家」当成争抢同一块 RAM 的两方。真正该动的是<b>快照的落脚点</b> —— 它为什么非得住 RAM？</p>
+</div>
+
+<h2 id="s4"><span class="num">4</span>方案：把快照从 RAM 搬到 NVMe 文件 arena</h2>
+
+<p>停放快照是「两次切换之间的死重」：停着的时候不参与计算，但占着 RAM 又不能被回收 —— 这正是逼专家让位的原因。把它换成一个<b>文件映射</b>，性质就全变了：</p>
+
+<ul>
+  <li>它是<b>页缓存</b>。内核可以在内存紧张时把它回写、变干净、然后回收，<b>不碰专家，也不吃 swap</b>。</li>
+  <li>它<b>不占用进程的常驻内存</b>，所以物理内存准入闸门不再需要拒绝它。</li>
+  <li>它落在 NVMe 上，恢复时是顺序读，比重新算一遍快两个数量级。</li>
+</ul>
+
+<h3>4.1 三个组件的分工</h3>
+
+<p><b>① <code>ConversationArena</code>（新增）</b>　一块有界的、文件支撑的内存池：</p>
+<ul>
+  <li>在指定目录建一个文件，<b>创建后立刻 unlink</b>。于是崩溃或重启后空间自动回收，没有需要校验的持久状态，也不怕残留半个快照。</li>
+  <li>分配器是 <b>4096 字节粒度 + 首次适配 + 空闲链合并</b>，保证碎片可控。</li>
+  <li>回收时用 <code>fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)</code> 把区间打洞 —— <b>尚未回写的部分就此丢弃，不再落盘</b>（这部分是真实收益，见第 6 节）。</li>
+  <li>容量在打开时就对照 <code>statvfs</code> 的空闲空间校验：一块「页写不回去」的映射在恢复时会直接报错，那比拒绝停放糟糕得多，所以宁可开不了。</li>
+</ul>
+
+<p><b>② <code>ConversationBuffer</code> 的分段后端改成 mmap（改动）</b>　这个类是快照缓冲的实际承载者，契约很硬：<b>追加零开销、地址不迁移、可深拷贝</b>。改造方式是加一个 <code>MappedSegment</code>：</p>
+<ul>
+  <li>有 arena 时从 arena 切内存，没有时退回 <code>operator new</code> —— 也就是说<b>不传 <code>--conversation-cache-file</code> 的安装，行为和以前完全一样</b>。</li>
+  <li>用 <code>heap_</code> 标志跟踪每一段的归属，确保 arena 的切出/归还账目准确。</li>
+</ul>
+
+<p><b>③ <code>generate.cpp</code> 打通（改动）</b>　新增 <code>--conversation-cache-file DIR</code> 参数；打开 arena 后<b>把停放准入从「物理内存」切换成「空闲磁盘」</b>（走 <code>statvfs</code>）；启动横幅里报告 arena 状态。</p>
+
+<h3>4.2 为什么这套设计是对的</h3>
+
+<table>
+  <tr><th>设计选择</th><th>理由</th></tr>
+  <tr><td>未链接文件（<code>open_file</code> 后 unlink）</td><td>崩溃自回收；无持久状态可损坏；不占可见命名空间</td></tr>
+  <tr><td><code>mmap</code> 而非 <code>read/write</code></td><td>恢复是页错误按需读，快照可原地更新（只有变化页变脏）</td></tr>
+  <tr><td>4096 字节粒度</td><td>与页大小对齐，避免读放大；碎片上界可控</td></tr>
+  <tr><td><code>PUNCH_HOLE</code> 回收</td><td>免掉「在回写窗口内被取代」的那部分写入（实测有效，见 6.1）</td></tr>
+  <tr><td>保留堆回退路径</td><td>默认行为零变化，降低上线风险</td></tr>
+  <tr><td>准入看磁盘而非内存</td><td>快照的落脚点变了，准入判据就该跟着变</td></tr>
+</table>
+
+<h2 id="s5"><span class="num">5</span>实测结果</h2>
+
+<p>测试形态：每路一条独立会话，填充到约 254,000 token，交替 3 轮。引擎处于<b>满驻留</b>（<code>2983/2983</code> 个可借出槽、22.75&nbsp;GiB）。</p>
+
+<h3>5.1 两路 × 3 轮</h3>
+
+<pre><code>lane0 turn0: cache_n=0      read=255519  prefill=2016.5 tok/s (126715.7 ms) wall=136.6s
+lane1 turn0: cache_n=0      read=255379  prefill=1933.4 tok/s (132089.8 ms) wall=146.0s
+lane0 turn1: cache_n=255514 read=33      prefill=4.9 tok/s  (6782.3 ms)  wall=10.4s
+lane1 turn1: cache_n=255374 read=33      prefill=10.9 tok/s (3030.7 ms)  wall=3.8s
+lane0 turn2: cache_n=255542 read=33      prefill=9.4 tok/s  (3523.2 ms)  wall=4.2s
+lane1 turn2: cache_n=255402 read=33      prefill=10.1 tok/s (3278.9 ms)  wall=3.9s</code></pre>
+
+<p>引擎侧对应记录：</p>
+
+<pre><code>prompt 255519 tokens = 0 reused + 255519 read in 126716 ms (2016.5 tok/s)
+resident RAM: 22.75 GiB of experts in RAM, 0 exchanged with the VRAM tier, 0 blob reads from the file
+conversation cache: parked 255527 tokens in 3553.4 ms; evictions=0
+conversation cache: restored 255514 tokens (checkpoint) in 2443.5 ms
+conversation cache: restored 255374 tokens (checkpoint) in 2367.6 ms
+conversation cache: restored 255542 tokens (checkpoint) in 2775.6 ms
+conversation cache: restored 255402 tokens (checkpoint) in 2559.9 ms</code></pre>
+
+<p>注意 turn0 之后的 <code>prefill</code> 数值很小（4.9–10.9&nbsp;tok/s）看起来反常，其实正常：分母是本轮真正<b>新读</b>的 token 数（33 个），不是 25 万个。25 万个 token 的 KV 是<b>恢复</b>来的，耗时记在 <code>restored … in … ms</code> 里，2.4–2.8 秒。</p>
+
+<h3>5.2 三路 × 3 轮</h3>
+
+<table>
+  <tr><th>轮次</th><th class="num">lane0 cache_n</th><th class="num">lane1 cache_n</th><th class="num">lane2 cache_n</th><th>新读</th></tr>
+  <tr><td>turn0 冷</td><td class="num">0</td><td class="num">0</td><td class="num">0</td><td class="num">255,519 / 255,379 / 255,578</td></tr>
+  <tr><td>turn1</td><td class="num">255,514</td><td class="num">255,374</td><td class="num">255,573</td><td class="num">33 / 33 / 33</td></tr>
+  <tr><td>turn2</td><td class="num">255,542</td><td class="num">255,402</td><td class="num">255,601</td><td class="num">33 / 33 / 33</td></tr>
+</table>
+
+<pre><code>lane0/1/2 turn0 冷预填充: 2013.0 / 1958.7 / 1914.0 tok/s
+restore 6 次全中: 2793.7 / 2843.9 / 2872.8 / 2754.6 / 3436.0 / 3213.6 ms
+evictions=0，parked=3，停放总量 16243359388 B = 15.13 GiB</code></pre>
+
+<div class="box good">
+  <p><b>3 路结论</b>：冷预填充 1914–2013&nbsp;tok/s，6/6 次恢复全部命中，0 驱逐，恢复 2.75–3.44 秒。</p>
+</div>
+
+<h3>5.3 专家驻留是「超线性」的开关</h3>
+
+<p>这是本次测出来最有价值的一条，也是「专家一个都不能少」的量化依据：</p>
+
+<table>
+  <tr><th>驻留</th><th class="num">可借出槽</th><th class="num">冷预填充</th><th class="num">日志里的 blob 读次数</th></tr>
+  <tr><td>22.65 GiB</td><td class="num">2903 / 2983</td><td class="num"><b>1198 tok/s</b></td><td class="num">5280</td></tr>
+  <tr><td>22.75 GiB</td><td class="num">2983 / 2983</td><td class="num"><b>2016 tok/s</b></td><td class="num"><b>0</b></td></tr>
+</table>
+
+<div class="chart">
+  <div class="row"><span class="lbl">2903 槽 / 22.65 GiB</span><span class="track"><span class="bar dim" style="width:59%"></span></span><span class="val">1198 tok/s</span></div>
+  <div class="row"><span class="lbl">2983 槽 / 22.75 GiB</span><span class="track"><span class="bar" style="width:100%"></span></span><span class="val">2016 tok/s</span></div>
+</div>
+
+<p><b>只差 80 个槽、0.1&nbsp;GiB，速度差 1.7 倍。</b>机制是：缺槽的那批专家要走 <code>mmap</code> 冷页错误，一次缺专家会触发几百次 4K 读，于是 <code>blob reads</code> 从 0 涨到 5280。所以「专家不损失」不是洁癖，它直接决定预填充能不能过 1800&nbsp;tok/s。这条同时也解释了第 3 节里路一（headroom 12）为什么掉到 685&nbsp;tok/s。</p>
+
+<h2 id="s6"><span class="num">6</span>代价与边界</h2>
+
+<h3>6.1 代价：停放确实会写 NVMe</h3>
+
+<p>「用未链接文件 + <code>PUNCH_HOLE</code>，所以不写盘」这个说法<b>只对了一半</b>。单测和合成探针确实显示「打洞可以免掉回写」，但在真实满驻留配置下并非如此。实测（<code>/sys/block/sdd/stat</code> 与进程 <code>write_bytes</code> 双向交叉验证）：</p>
+
+<table>
+  <tr><th>场景</th><th class="num">真实落盘</th><th>说明</th></tr>
+  <tr><td>默认脏页阈值，2 路 × 2 轮（4 次 park）</td><td class="num"><b>8.264 GiB</b></td><td>进程侧 8.249 GiB，两路计数一致</td></tr>
+  <tr><td>阈值提到 16 GiB / 24 GiB 后</td><td class="num">7.441 GiB</td><td>只降 10%，<b>杠杆无效</b></td></tr>
+  <tr><td>合成探针：写 8 GiB + 停 5 秒 + 打洞（内存宽裕）</td><td class="num">1603 MiB → <b>27.6 MiB</b></td><td>内存宽裕时阈值极有效 —— 是<b>假象</b></td></tr>
+</table>
+
+<div class="box bad">
+  <p><b>为什么会写盘：</b>满驻留时专家占掉了 RAM，内核<b>没有办法</b>把 5&nbsp;GiB 快照保持成脏页，必须回写才能把它变成可回收的干净页、把 RAM 让给下一次停放。<code>PUNCH_HOLE</code> 只能免掉「在回写窗口内就被取代」的那一小部分。</p>
+  <p><b>所以：回写是「换回 RAM」的代价，不是缺陷。</b>提高全局脏页阈值在真实配置下只降 10%，而在无专家驻留时会给出「27.6 MiB」的漂亮假象 —— <b>不要为此改系统 sysctl</b>。</p>
+</div>
+
+<p><b>换算</b>：约 2&nbsp;GiB／次换道。600&nbsp;TBW 的盘约合 30 万次换道。对照「不修 = 每次重算 130 秒 + 19&nbsp;GiB 只读」，这笔账明显划算。</p>
+
+<p>源码注释里原来写着「被取代的写入不会到盘上」，与实测不符，已按实测改成「打洞只免掉尚未回写的部分，并附上 8.26→7.44&nbsp;GiB 的测量」，避免后来人误信。</p>
+
+<h3>6.2 边界：3 路是上限</h3>
+
+<p>停放预算是 <code>--conversation-cache-mib 16384</code>（16&nbsp;GiB）。3 路实测已占 <b>15.13&nbsp;GiB</b>，只剩约 0.9&nbsp;GiB 余量。每路 254K 快照约 4.7–5.1&nbsp;GiB。</p>
+
+<div class="box warn">
+  <p><b>4 路会溢出</b>，触发最旧快照驱逐，又回到「切换重算」。想要更多路数，就把 <code>--conversation-cache-mib</code> 抬到 24–32&nbsp;GiB（磁盘有 321&nbsp;GiB 空闲，放得下）。</p>
+</div>
+
+<h3>6.3 边界：解决的是「交替」，不是「并行」</h3>
+
+<p>引擎仍然是单序列 FIFO。<b>多路请求依然是排队串行的</b>，聚合吞吐不会因为这次改动而上涨。这次买到的是「换回来不用重算」，不是「同时算两路」。这个区分很重要，别把它误当成并发能力的提升。</p>
+
+<h2 id="s7"><span class="num">7</span>验证与交付</h2>
+
+<h3>7.1 回归（全绿）</h3>
+
+<table>
+  <tr><th>测试</th><th>结果</th></tr>
+  <tr><td><code>conversation_arena_test</code></td><td>6212 checks passed（缓冲契约、分配器复用与合并、耗尽、堆回退、文件支撑）</td></tr>
+  <tr><td><code>conversation_cache_test</code></td><td>4175 checks passed</td></tr>
+  <tr><td><code>conversation_memory_test</code></td><td>23 checks passed</td></tr>
+  <tr><td><code>conversation_transfer_test</code></td><td>exit 0</td></tr>
+  <tr><td><code>conversation_validation_test</code></td><td>972 host-only checks passed</td></tr>
+  <tr><td><code>conversation_snapshot_test</code></td><td>1889 checks passed</td></tr>
+</table>
+
+<p>逻辑等价性由单测证明：<code>ConversationBuffer</code> 换成 mmap 后端后，<b>追加零开销、地址不迁移、可深拷贝</b>三条硬契约全部保持。</p>
+
+<h3>7.2 交付物</h3>
+
+<table>
+  <tr><th>文件</th><th>用途</th></tr>
+  <tr><td><code>patches/strata-file-cache/strata-file-cache.patch</code></td><td>引擎源码补丁，6 个文件、+883/−164，已验证可干净 <code>git apply</code> 到基线 <code>99f3dbd</code></td></tr>
+  <tr><td><code>apply-to-strata.sh</code></td><td>一键重打：打补丁 → 改 unit/config → 编译 → 部属到 <code>engine/strata</code> → 重启 → 跑回归。<b>已端到端验证</b></td></tr>
+  <tr><td><code>make-patch.sh</code></td><td>从工作树重新生成补丁（含新增文件）</td></tr>
+  <tr><td><code>sync-build-run.sh</code></td><td>开发循环：暂存文件 → 工作树 → 编译 → 跑测试族</td></tr>
+  <tr><td><code>multilane-test.py</code></td><td>多路长会话压测 harness（<code>--tokens --lanes --rounds</code>）</td></tr>
+  <tr><td><code>RESULTS.md</code></td><td>逐项原始证据</td></tr>
+</table>
+
+<h3>7.3 生效配置</h3>
+
+<pre><code>strata-q2_0.json:
+  --max-context 262144
+  --conversation-cache-mib 16384
+  --conversation-cache-slots 6
+  --conversation-cache-min-free-mib 512
+  --conversation-cache-file /home/cx/strata-data/conv-cache   ← 新增
+
+strata.service:
+  Environment=HOME=/home/cx STRATA_RESIDENT_HEADROOM_GIB=4    ← 从 12 回调
+
+engine/strata 与 build/strata 同 md5（3b39de54…）</code></pre>
+
+<h2 id="s8"><span class="num">8</span>踩过的坑与教训</h2>
+
+<h3>8.1 测量脚本本身的 bug 造出了假数字</h3>
+<p>第一版 <code>headline-run.sh</code> 的逻辑是「重启直到正好 2983/2983 才停」。问题是遇到达不到的时候它不放弃，而是把引擎留在<b>最差的那一次</b>（1582 槽）再去测量 —— 于是报出 872&nbsp;tok/s 的假结果，误导了一轮判断。<b>已改为「达到门槛即采用」，并强制打印实际驻留数。</b></p>
+<p>教训：<b>基准脚本必须报告它实际测到的条件</b>，不能只报告目标条件。</p>
+
+<h3>8.2 被污染的 VM 造出了「单调下滑」的幻象</h3>
+<p>有一段时间连续重启看到驻留一路下滑：2748 → 2474 → 2244 → 2033 → 1793 → 1582。「机制在泄漏」看起来证据确凿。</p>
+<p>实际原因是那台 WSL <b>已经被跑脏了</b>：swap 被改成 24&nbsp;GiB 且已用掉 8.5&nbsp;GiB，同时跑着 ollama、dockerd、n8n、cursor-agent、hermes、next-server 等一堆服务，<code>MemAvailable</code> 本来就在漂移。</p>
+<p>VM 重启后，在干净基线上重做实验：<b>6 次连续启动全部 2983/2983</b>（无论加不加 <code>drop_caches</code>）。</p>
+<div class="box warn">
+  <p><b>教训：报驻留／预填充数字之前，先确认 VM 是干净的。</b>同一条曾经也出现在预填充上 —— 主机空闲时 1900–2100&nbsp;tok/s，被 Cursor／浏览器抢占时 780–990&nbsp;tok/s。<b>报数字必须注明当时的机器状态。</b></p>
+</div>
+
+<h3>8.3 「不写盘」的说法过强，已按实测更正</h3>
+<p>设计文档与源码注释都隐含「<code>PUNCH_HOLE</code> 让脏页永不落盘」。合成探针（内存宽裕）支持这个说法，真实配置（专家满驻留）不支持。已更正注释并附上测量，避免后来人据此做容量规划。</p>
+
+<h3>8.4 判读「命中」别只看一个数</h3>
+<p>引擎每次请求打印的 <code>cache_n</code> 才是判「会话 KV 命中」的权威；<code>resident RAM: … blob reads from the file</code> 才是判「专家是否真的全驻留」的权威。两个数各管一层，混着看会把「专家缓存正常、会话缓存失效」误诊成「专家缓存坏了」。</p>
+
+<h2 id="s9"><span class="num">9</span>附录：如何自己复核</h2>
+
+<pre><code># 一次性重打（含编译、部属、重启、回归）
+bash patches/strata-file-cache/apply-to-strata.sh
+
+# 头条测量：满驻留 + 2 路 254K × 3 轮
+bash scripts/headline-run.sh
+
+# 3 路
+LANES=3 bash scripts/_run_lanes.sh</code></pre>
+
+<p><b>判读三件事，缺一不可：</b></p>
+<ol>
+  <li><code>FileExpertSource: N of the prompt path's 2983 lendable slots</code> —— 专家驻留够不够（要 2983）。</li>
+  <li><code>cache_n</code> 对比 <code>read</code> —— 前缀有没有命中（应看到 <code>read=33</code>）。</li>
+  <li><code>evictions=0</code> 加 <code>restored … in … ms</code> —— 停放没被挤掉、恢复是秒级。</li>
+</ol>
+
+<div class="box">
+  <p><b>还想往上走的话，优先级建议：</b>① 把 <code>--conversation-cache-mib</code> 抬到 24–32&nbsp;GiB 换 4–5 路；② 如果写盘量成为顾虑，考虑给 arena 单独挂一块盘、或把停放压缩后再写。至于真正的「并行」，那是另一场架构改造（连续批处理 / 多槽 KV 管理），不在本次范围。</p>
+</div>
+
+<footer>
+  Strata 多路并发优化 · 2026-10-04 · 本报告由本机 Agent 成稿（Kimi 额度未恢复）。<br>
+  原始证据：<code>patches/strata-file-cache/RESULTS.md</code>
+</footer>
+
+</main>
+</body>
+</html>

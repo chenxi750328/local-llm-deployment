@@ -1,0 +1,1191 @@
+# Strata: NVMe file-backed conversation cache (ConversationArena)
+#
+# Lets a multi-lane 256K conversation park its KV snapshot on disk instead of
+# giving up expert residency, so switching lanes restores from the file arena
+# (100% prefix reuse, no recompute) while the experts stay in RAM.
+#
+# Base commit:
+#   99f3dbd0b21d1401b3769e0c0d963913607f380b  Merge branch 'f-138-fixB' into f-138-prs
+#
+# Apply from the repository root with:
+#   git apply --index <this file>     (or: patch -p1 < this file)
+#
+# Files touched:
+#   CMakeLists.txt                              (build conversation tests)
+#   include/strata/core/conversation_buffer.hpp (MappedSegment backend)
+#   src/program/generate.cpp                    (--conversation-cache-file)
+#   include/strata/core/conversation_arena.hpp  (new)
+#   src/core/conversation_arena.cpp             (new)
+#   src/core/conversation_arena_test.cpp        (new)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index ff8766b..47da566 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -60,12 +60,16 @@ option(STRATA_WERROR "Treat compiler warnings as errors" OFF)
+ 
+ if(STRATA_BUILD_CONVERSATION_TESTS)
+   enable_testing()
+-  add_executable(conversation_cache_test src/core/conversation_cache_test.cpp)
++  add_executable(conversation_cache_test src/core/conversation_cache_test.cpp src/core/conversation_arena.cpp)
+   target_include_directories(conversation_cache_test PRIVATE include)
+   add_test(NAME conversation_cache_test COMMAND conversation_cache_test)
+   add_executable(conversation_memory_test src/core/conversation_memory_test.cpp src/core/conversation_memory.cpp)
+   target_include_directories(conversation_memory_test PRIVATE include)
+   add_test(NAME conversation_memory_test COMMAND conversation_memory_test)
++  add_executable(conversation_arena_test src/core/conversation_arena_test.cpp src/core/conversation_arena.cpp)
++  target_include_directories(conversation_arena_test PRIVATE include)
++  add_test(NAME conversation_arena_test COMMAND conversation_arena_test)
++  set_tests_properties(conversation_arena_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+ endif()
+ 
+ if(STRATA_ENABLE_CUDA)
+@@ -349,7 +353,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+   # about arithmetic, and this one knows the ORDER the arithmetic happens in.
+   add_library(strata_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
+     src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp
+-    src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/peer_experts.cpp)
++    src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/conversation_arena.cpp src/core/peer_experts.cpp)
+   target_include_directories(strata_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+   target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
+   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/file_expert_source_test.cpp")
+diff --git a/include/strata/core/conversation_arena.hpp b/include/strata/core/conversation_arena.hpp
+new file mode 100755
+index 0000000..3c43fa5
+--- /dev/null
++++ b/include/strata/core/conversation_arena.hpp
+@@ -0,0 +1,104 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <mutex>
++#include <optional>
++#include <string>
++#include <vector>
++
++namespace strata::core {
++
++// Free bytes on the filesystem holding `directory`, or unknown when it cannot be
++// inspected. Unknown is deliberately distinct from zero: a path that cannot be
++// stat'ed must never read as "full" and silently disable parking.
++std::optional<uint64_t> free_disk_bytes(const std::string& directory);
++
++// A bounded carve on a fast SSD for parked conversation snapshots.
++//
++// Parked images are dead weight between switches, and while they sit in ordinary
++// heap memory they cannot be evicted: that is what forces the resident expert
++// arena to give up RAM (STRATA_RESIDENT_HEADROOM_GIB) before a 256K conversation
++// can be parked at all. Backed by a file mapping instead, a parked image is page
++// cache: the kernel can write it back and then drop the (now clean) pages, which
++// is what returns the RAM to the experts. A release punches the range out, so
++// the part that is still dirty - the part superseded inside the flusher's window
++// - never reaches the drive.
++//
++// Cost, measured: parking spends drive writes. Under full expert residency the
++// RAM cannot hold the images dirty, so a 2-lane cycle over a 254K-token pair
++// wrote 7.4-8.3 GiB. That is the price of the RAM, not a bug: without the file
++// arena the same switch recomputes the whole 255K prefix instead.
++//
++// The backing file is created and immediately unlinked: a crash or a restart
++// reclaims the space with no cleanup step and no persisted state to validate.
++class ConversationArena {
++public:
++    // Every carve is a multiple of this; it bounds the internal fragmentation.
++    static constexpr size_t granularity = 4096;
++
++    ConversationArena() = default;
++    ~ConversationArena();
++    ConversationArena(const ConversationArena&) = delete;
++    ConversationArena& operator=(const ConversationArena&) = delete;
++
++    // Backs the arena with an unlinked file in `directory`. The file is sparse,
++    // so it costs nothing up front, but `capacity` must fit in the free space
++    // that is there: a mapping whose pages cannot be written back would fault
++    // once the snapshot is read again, which is far worse than refusing to park.
++    bool open_file(const std::string& directory, size_t capacity, std::string& error);
++    // Anonymous memory with the same carving policy and no drive behind it.
++    bool open_memory(size_t capacity, std::string& error);
++    void close();
++
++    bool enabled() const { return base_ != nullptr; }
++    size_t capacity() const { return capacity_; }
++    size_t used() const { return used_; }
++    // High-water mark since the last open: `used()` is zero between requests,
++    // so this is what tells an operator the arena is actually being used.
++    size_t peak() const {
++        std::lock_guard<std::mutex> lock(mu_);
++        return peak_;
++    }
++
++    // At least `bytes`, or nullptr when the arena is exhausted. The result never
++    // moves: nothing relocates a carve, which is what lets a snapshot be updated
++    // in place (only its changed pages get dirty, and only those are written).
++    void* allocate(size_t bytes);
++    // Returns a carve. Its contents are dead, so a file arena punches the range
++    // out: whatever has not been written back yet is dropped instead of being
++    // written. Measured on a 35 GiB box with the experts all resident, most of a
++    // parked 5 GiB image has already been written by the time it is superseded -
++    // the kernel cannot hold the images as dirty pages when the pinned experts
++    // have taken the RAM, so a high dirty threshold does not avoid the writes
++    // (raising it to 16/24 GiB moved 8.26 GiB to 7.44 GiB per park cycle).
++    // The writes are what buys the RAM back; the punch only avoids writing the
++    // pages that were superseded inside the flusher's window.
++    void release(void* p, size_t bytes);
++
++private:
++    struct Block {
++        size_t offset = 0, size = 0;
++    };
++
++    void discard(size_t offset, size_t size);
++
++    int fd_ = -1;
++    uint8_t* base_ = nullptr;
++    size_t capacity_ = 0;   // bytes the arena owns
++    size_t bump_ = 0;       // first never-used offset
++    size_t used_ = 0;       // live carves, for reporting
++    size_t peak_ = 0;       // high-water mark of used_, for reporting
++    std::vector<Block> free_;   // sorted by offset, coalesced
++    mutable std::mutex mu_;
++};
++
++// The process-wide arena ConversationBuffer carves from. Null (the default)
++// keeps the ordinary heap path, so an installation that does not pass
++// --conversation-cache-file behaves exactly as before.
++ConversationArena* conversation_arena_default();
++void conversation_arena_set_default(ConversationArena* arena);
++// A process-lifetime arena, for a server that installs one at startup.
++ConversationArena& conversation_arena_instance();
++
++} // namespace strata::core
+diff --git a/include/strata/core/conversation_buffer.hpp b/include/strata/core/conversation_buffer.hpp
+index 1cb8af7..790d8a1 100644
+--- a/include/strata/core/conversation_buffer.hpp
++++ b/include/strata/core/conversation_buffer.hpp
+@@ -1,154 +1,245 @@
+-#pragma once
+-
+-#include <algorithm>
+-#include <cstddef>
+-#include <cstdint>
+-#include <cstring>
+-#include <initializer_list>
+-#include <utility>
+-#include <vector>
+-
+-namespace strata::core {
+-
+-// Snapshot-owned host storage. Appending never relocates existing payloads;
+-// only the small segment directory can move. No sharing or copy-on-write is
+-// needed because a parked image and its retained active buffers have one owner.
+-class ConversationBuffer {
+-public:
+-    static constexpr size_t segment_bytes = 16 * 1024 * 1024;
+-    ConversationBuffer() = default;
+-    ConversationBuffer(std::initializer_list<uint8_t> values) {
+-        resize(values.size());
+-        visit(0, size(), [&](uint8_t* p, size_t n, size_t at) {
+-            std::memcpy(p, values.begin() + at, n);
+-            return true;
+-        });
+-    }
+-    ConversationBuffer(const ConversationBuffer&) = default;
+-    ConversationBuffer& operator=(const ConversationBuffer&) = default;
+-    ConversationBuffer(ConversationBuffer&& other) noexcept
+-        : segments_(std::move(other.segments_)), size_(std::exchange(other.size_, 0)) {}
+-    ConversationBuffer& operator=(ConversationBuffer&& other) noexcept {
+-        if (this == &other) return *this;
+-        segments_ = std::move(other.segments_);
+-        size_ = std::exchange(other.size_, 0);
+-        return *this;
+-    }
+-
+-    size_t size() const { return size_; }
+-    bool empty() const { return size_ == 0; }
+-    size_t bytes() const {
+-        size_t n = segments_.capacity() * sizeof(Segment);
+-        for (const auto& segment : segments_) n += segment.capacity();
+-        return n;
+-    }
+-    // Includes the old directory while reserve allocates its replacement.
+-    // Saturation makes an overflowing estimate fail admission before resize.
+-    size_t allocation_peak(size_t n) const {
+-        size_t total = bytes();
+-        if (n <= size_) return total;
+-        const size_t spare = segments_.empty() ? 0 : segments_.back().capacity() - segments_.back().size();
+-        const size_t extra = n - size_ - std::min(n - size_, spare);
+-        const size_t full = extra / segment_bytes, tail = extra % segment_bytes;
+-        if (!add(total, full * segment_bytes)) return SIZE_MAX;
+-        if (tail && !add(total, segment_capacity(tail, full ? segment_bytes :
+-                segments_.empty() ? 0 : segments_.back().capacity(), size_ != 0))) return SIZE_MAX;
+-        size_t count = segments_.size();
+-        if (!add(count, full + (tail != 0))) return SIZE_MAX;
+-        if (count > segments_.capacity() &&
+-            (count > SIZE_MAX / sizeof(Segment) || !add(total, count * sizeof(Segment)))) return SIZE_MAX;
+-        return total;
+-    }
+-    void resize(size_t n, uint8_t value = 0) {
+-        if (n > size_) {
+-            const bool growing = size_ != 0;
+-            const size_t spare = segments_.empty() ? 0 : segments_.back().capacity() - segments_.back().size();
+-            const size_t extend = std::min(n - size_, spare);
+-            const size_t extra = n - size_ - extend;
+-            segments_.reserve(segments_.size() + extra / segment_bytes + (extra % segment_bytes != 0));
+-            if (extend) {
+-                segments_.back().resize(segments_.back().size() + extend, value);
+-                size_ += extend;
+-            }
+-            while (size_ < n) {
+-                const size_t count = std::min(segment_bytes, n - size_);
+-                const size_t previous = segments_.empty() ? 0 : segments_.back().capacity();
+-                Segment segment;
+-                segment.reserve(segment_capacity(count, previous, growing));
+-                segment.resize(count, value);
+-                segments_.push_back(std::move(segment));
+-                size_ += count;
+-            }
+-        } else {
+-            while (!segments_.empty() && size_ - segments_.back().size() >= n) {
+-                size_ -= segments_.back().size();
+-                segments_.pop_back();
+-            }
+-            if (size_ > n) segments_.back().resize(segments_.back().size() - (size_ - n));
+-            size_ = n;
+-        }
+-    }
+-    void pop_back() { resize(size_ - 1); }
+-
+-    // fn(pointer, count, absolute_offset); false aborts a transfer immediately.
+-    template<class Fn> bool visit(size_t offset, size_t count, Fn fn) {
+-        return visit_impl(*this, offset, count, fn);
+-    }
+-    template<class Fn> bool visit(size_t offset, size_t count, Fn fn) const {
+-        return visit_impl(*this, offset, count, fn);
+-    }
+-    bool read(void* target, size_t offset, size_t count) const {
+-        return visit(offset, count, [&](const uint8_t* p, size_t n, size_t at) {
+-            std::memcpy(static_cast<uint8_t*>(target) + at - offset, p, n);
+-            return true;
+-        });
+-    }
+-    bool operator==(const ConversationBuffer& other) const {
+-        if (size_ != other.size_) return false;
+-        size_t a = 0, b = 0, x = 0, y = 0;
+-        while (a < segments_.size() && b < other.segments_.size()) {
+-            const auto& left = segments_[a];
+-            const auto& right = other.segments_[b];
+-            const size_t n = std::min(left.size() - x, right.size() - y);
+-            if (std::memcmp(left.data() + x, right.data() + y, n)) return false;
+-            x += n; y += n;
+-            if (x == left.size()) { ++a; x = 0; }
+-            if (y == right.size()) { ++b; y = 0; }
+-        }
+-        return true;
+-    }
+-
+-private:
+-    using Segment = std::vector<uint8_t>;
+-    // A fresh capture allocates exactly its payload. Later appends reserve
+-    // geometrically growing segments, bounded by 16 MiB. Small chat turns then
+-    // extend the final allocation instead of adding one transfer per turn.
+-    static size_t segment_capacity(size_t count, size_t previous, bool growing) {
+-        if (!growing) return count;
+-        return std::max(count, std::min(segment_bytes, std::max<size_t>(65536, std::min(previous, segment_bytes/2)*2)));
+-    }
+-    static bool add(size_t& n, size_t extra) {
+-        if (extra > SIZE_MAX - n) return false;
+-        n += extra;
+-        return true;
+-    }
+-    template<class Self, class Fn> static bool visit_impl(Self& self, size_t offset, size_t count, Fn fn) {
+-        if (offset > self.size_ || count > self.size_ - offset) return false;
+-        size_t begin = 0;
+-        for (auto& segment : self.segments_) {
+-            if (!count) break;
+-            const size_t end = begin + segment.size();
+-            if (offset < end) {
+-                const size_t n = std::min(count, end - offset);
+-                if (!fn(segment.data() + offset - begin, n, offset)) return false;
+-                offset += n; count -= n;
+-            }
+-            begin = end;
+-        }
+-        return count == 0;
+-    }
+-    std::vector<Segment> segments_;
+-    size_t size_ = 0;
+-};
+-
+-} // namespace strata::core
++#pragma once
++
++#include "strata/core/conversation_arena.hpp"
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <initializer_list>
++#include <new>
++#include <utility>
++#include <vector>
++
++namespace strata::core {
++
++// Snapshot-owned host storage. Appending never relocates existing payloads;
++// only the small segment directory can move. No sharing or copy-on-write is
++// needed because a parked image and its retained active buffers have one owner.
++//
++// Segments come from the process-wide ConversationArena when one is installed
++// (--conversation-cache-file), and from the heap otherwise. The arena path is
++// what lets a parked image be evicted and re-read without the kernel having to
++// move an expert out of RAM first; it is never mixed with the heap path inside
++// one process, so a carve is always returned to the allocator that made it.
++class ConversationBuffer {
++public:
++    static constexpr size_t segment_bytes = 16 * 1024 * 1024;
++    ConversationBuffer() = default;
++    ConversationBuffer(std::initializer_list<uint8_t> values) {
++        resize(values.size());
++        visit(0, size(), [&](uint8_t* p, size_t n, size_t at) {
++            std::memcpy(p, values.begin() + at, n);
++            return true;
++        });
++    }
++    ConversationBuffer(const ConversationBuffer&) = default;
++    ConversationBuffer& operator=(const ConversationBuffer&) = default;
++    ConversationBuffer(ConversationBuffer&& other) noexcept
++        : segments_(std::move(other.segments_)), size_(std::exchange(other.size_, 0)) {}
++    ConversationBuffer& operator=(ConversationBuffer&& other) noexcept {
++        if (this == &other) return *this;
++        segments_ = std::move(other.segments_);
++        size_ = std::exchange(other.size_, 0);
++        return *this;
++    }
++
++    size_t size() const { return size_; }
++    bool empty() const { return size_ == 0; }
++    size_t bytes() const {
++        size_t n = segments_.capacity() * sizeof(Segment);
++        for (const auto& segment : segments_) n += segment.capacity();
++        return n;
++    }
++    // Includes the old directory while reserve allocates its replacement.
++    // Saturation makes an overflowing estimate fail admission before resize.
++    size_t allocation_peak(size_t n) const {
++        size_t total = bytes();
++        if (n <= size_) return total;
++        const size_t spare = segments_.empty() ? 0 : segments_.back().capacity() - segments_.back().size();
++        const size_t extra = n - size_ - std::min(n - size_, spare);
++        const size_t full = extra / segment_bytes, tail = extra % segment_bytes;
++        if (!add(total, full * segment_bytes)) return SIZE_MAX;
++        if (tail && !add(total, segment_capacity(tail, full ? segment_bytes :
++                segments_.empty() ? 0 : segments_.back().capacity(), size_ != 0))) return SIZE_MAX;
++        size_t count = segments_.size();
++        if (!add(count, full + (tail != 0))) return SIZE_MAX;
++        if (count > segments_.capacity() &&
++            (count > SIZE_MAX / sizeof(Segment) || !add(total, count * sizeof(Segment)))) return SIZE_MAX;
++        return total;
++    }
++    void resize(size_t n, uint8_t value = 0) {
++        if (n > size_) {
++            const bool growing = size_ != 0;
++            const size_t spare = segments_.empty() ? 0 : segments_.back().capacity() - segments_.back().size();
++            const size_t extend = std::min(n - size_, spare);
++            const size_t extra = n - size_ - extend;
++            segments_.reserve(segments_.size() + extra / segment_bytes + (extra % segment_bytes != 0));
++            if (extend) {
++                segments_.back().resize(segments_.back().size() + extend, value);
++                size_ += extend;
++            }
++            while (size_ < n) {
++                const size_t count = std::min(segment_bytes, n - size_);
++                const size_t previous = segments_.empty() ? 0 : segments_.back().capacity();
++                Segment segment;
++                segment.reserve(segment_capacity(count, previous, growing));
++                segment.resize(count, value);
++                segments_.push_back(std::move(segment));
++                size_ += count;
++            }
++        } else {
++            while (!segments_.empty() && size_ - segments_.back().size() >= n) {
++                size_ -= segments_.back().size();
++                segments_.pop_back();
++            }
++            if (size_ > n) segments_.back().resize(segments_.back().size() - (size_ - n));
++            size_ = n;
++        }
++    }
++    void pop_back() { resize(size_ - 1); }
++
++    // fn(pointer, count, absolute_offset); false aborts a transfer immediately.
++    template<class Fn> bool visit(size_t offset, size_t count, Fn fn) {
++        return visit_impl(*this, offset, count, fn);
++    }
++    template<class Fn> bool visit(size_t offset, size_t count, Fn fn) const {
++        return visit_impl(*this, offset, count, fn);
++    }
++    bool read(void* target, size_t offset, size_t count) const {
++        return visit(offset, count, [&](const uint8_t* p, size_t n, size_t at) {
++            std::memcpy(static_cast<uint8_t*>(target) + at - offset, p, n);
++            return true;
++        });
++    }
++    bool operator==(const ConversationBuffer& other) const {
++        if (size_ != other.size_) return false;
++        size_t a = 0, b = 0, x = 0, y = 0;
++        while (a < segments_.size() && b < other.segments_.size()) {
++            const auto& left = segments_[a];
++            const auto& right = other.segments_[b];
++            const size_t n = std::min(left.size() - x, right.size() - y);
++            if (std::memcmp(left.data() + x, right.data() + y, n)) return false;
++            x += n; y += n;
++            if (x == left.size()) { ++a; x = 0; }
++            if (y == right.size()) { ++b; y = 0; }
++        }
++        return true;
++    }
++
++private:
++    // The std::vector<uint8_t> subset this buffer uses, so a segment can come
++    // from the conversation arena instead of the heap. Copying is a plain deep
++    // copy because retention is not shared: `bytes()` counts each segment's
++    // capacity, and admission would be wrong if two buffers pointed at one carve.
++    class MappedSegment {
++    public:
++        MappedSegment() = default;
++        ~MappedSegment() { drop(); }
++        MappedSegment(const MappedSegment& other) { assign(other); }
++        MappedSegment& operator=(const MappedSegment& other) {
++            if (this != &other) assign(other);
++            return *this;
++        }
++        MappedSegment(MappedSegment&& other) noexcept
++            : data_(other.data_), size_(other.size_), capacity_(other.capacity_), heap_(other.heap_) {
++            other.data_ = nullptr; other.size_ = other.capacity_ = 0; other.heap_ = true;
++        }
++        MappedSegment& operator=(MappedSegment&& other) noexcept {
++            if (this != &other) {
++                drop();
++                data_ = other.data_; size_ = other.size_; capacity_ = other.capacity_; heap_ = other.heap_;
++                other.data_ = nullptr; other.size_ = other.capacity_ = 0; other.heap_ = true;
++            }
++            return *this;
++        }
++
++        uint8_t* data() { return data_; }
++        const uint8_t* data() const { return data_; }
++        size_t size() const { return size_; }
++        size_t capacity() const { return capacity_; }
++
++        void reserve(size_t n) {
++            if (n <= capacity_) return;
++            if (auto* arena = conversation_arena_default()) {
++                // The arena bounds parked snapshots, but a full carve must not
++                // become a failed capture: an image that does not fit still gets
++                // an ordinary heap carve, exactly as it would with no arena. The
++                // budget makes that overflow transient.
++                if (void* p = arena->allocate(n)) { relocate(p, n, /*heap=*/false); return; }
++            }
++            void* p = ::operator new(n);
++            relocate(p, n, /*heap=*/true);
++        }
++
++        void resize(size_t n, uint8_t value = 0) {
++            if (n > capacity_) reserve(n);
++            if (n > capacity_) return;
++            if (n > size_) std::memset(data_ + size_, value, n - size_);
++            size_ = n;
++        }
++
++    private:
++        void relocate(void* p, size_t n, bool heap) {   // takes ownership of p
++            if (data_) {
++                std::memcpy(p, data_, std::min(size_, n));
++                drop();
++            }
++            data_ = static_cast<uint8_t*>(p);
++            capacity_ = n;
++            heap_ = heap;
++            if (size_ > capacity_) size_ = capacity_;
++        }
++        // Returns the carve to whichever allocator produced it. Asking the
++        // process arena at drop time instead would corrupt the heap the moment
++        // the arena is installed or torn down around a live buffer.
++        void drop() {
++            if (!data_) return;
++            if (heap_) ::operator delete(data_);
++            else if (auto* arena = conversation_arena_default()) arena->release(data_, capacity_);
++            data_ = nullptr; size_ = capacity_ = 0; heap_ = true;
++        }
++        void assign(const MappedSegment& other) {
++            if (other.size_ == 0) { drop(); return; }
++            reserve(other.size_);
++            if (capacity_ < other.size_) return;
++            std::memcpy(data_, other.data_, other.size_);
++            size_ = other.size_;
++        }
++        uint8_t* data_ = nullptr;
++        size_t size_ = 0, capacity_ = 0;
++        bool heap_ = true;   // owns its block; false means a conversation arena carve
++    };
++    using Segment = MappedSegment;
++    // A fresh capture allocates exactly its payload. Later appends reserve
++    // geometrically growing segments, bounded by 16 MiB. Small chat turns then
++    // extend the final allocation instead of adding one transfer per turn.
++    static size_t segment_capacity(size_t count, size_t previous, bool growing) {
++        if (!growing) return count;
++        return std::max(count, std::min(segment_bytes, std::max<size_t>(65536, std::min(previous, segment_bytes/2)*2)));
++    }
++    static bool add(size_t& n, size_t extra) {
++        if (extra > SIZE_MAX - n) return false;
++        n += extra;
++        return true;
++    }
++    template<class Self, class Fn> static bool visit_impl(Self& self, size_t offset, size_t count, Fn fn) {
++        if (offset > self.size_ || count > self.size_ - offset) return false;
++        size_t begin = 0;
++        for (auto& segment : self.segments_) {
++            if (!count) break;
++            const size_t end = begin + segment.size();
++            if (offset < end) {
++                const size_t n = std::min(count, end - offset);
++                if (!fn(segment.data() + offset - begin, n, offset)) return false;
++                offset += n; count -= n;
++            }
++            begin = end;
++        }
++        return count == 0;
++    }
++    std::vector<Segment> segments_;
++    size_t size_ = 0;
++};
++
++} // namespace strata::core
+diff --git a/src/core/conversation_arena.cpp b/src/core/conversation_arena.cpp
+new file mode 100755
+index 0000000..3e7c82a
+--- /dev/null
++++ b/src/core/conversation_arena.cpp
+@@ -0,0 +1,227 @@
++#include "strata/core/conversation_arena.hpp"
++
++#include <cerrno>
++#include <cstring>
++
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <sys/statvfs.h>
++#include <unistd.h>
++
++#ifndef MAP_NORESERVE
++#define MAP_NORESERVE 0
++#endif
++
++namespace strata::core {
++namespace {
++
++size_t round_up(size_t n) {
++    const size_t g = ConversationArena::granularity;
++    if (n == 0 || n > SIZE_MAX - (g - 1)) return 0;
++    return (n + (g - 1)) / g * g;
++}
++
++std::string errno_text(const char* what) {
++    return std::string(what) + ": " + std::strerror(errno);
++}
++
++} // namespace
++
++std::optional<uint64_t> free_disk_bytes(const std::string& directory) {
++    struct statvfs info {};
++    if (::statvfs(directory.c_str(), &info) != 0) return std::nullopt;
++    // f_bavail is what an unprivileged process may actually use; the sparse
++    // arena's unwritten pages are not counted anywhere, which is correct - only
++    // the pages a snapshot really touches consume the drive.
++    const uint64_t unit = info.f_frsize != 0 ? (uint64_t) info.f_frsize : (uint64_t) info.f_bsize;
++    if (unit == 0) return std::nullopt;
++    return (uint64_t) info.f_bavail * unit;
++}
++
++ConversationArena::~ConversationArena() { close(); }
++
++void ConversationArena::close() {
++    std::lock_guard<std::mutex> lock(mu_);
++    if (base_) {
++        // Drop the whole reservation. For a file arena this also drops any
++        // pending writeback, so shutting down never flushes parked images.
++        ::munmap(base_, capacity_);
++        base_ = nullptr;
++    }
++    if (fd_ >= 0) {
++        ::close(fd_);
++        fd_ = -1;
++    }
++    capacity_ = bump_ = used_ = peak_ = 0;
++    free_.clear();
++}
++
++bool ConversationArena::open_file(const std::string& directory, size_t capacity, std::string& error) {
++    if (capacity == 0) {
++        error = "conversation arena: zero capacity";
++        return false;
++    }
++    // Fail closed here rather than at the first write: a mapping that cannot be
++    // written back faults much later, in the middle of a capture, and by then the
++    // process has already committed to parking on it.
++    constexpr uint64_t margin = 256ull << 20;
++    if (const auto free_bytes = free_disk_bytes(directory)) {
++        if ((uint64_t) capacity + margin > *free_bytes) {
++            error = "conversation arena: needs " + std::to_string(capacity >> 20) + " MiB but only " +
++                    std::to_string(*free_bytes >> 20) + " MiB is free in " + directory;
++            return false;
++        }
++    } else {
++        error = "conversation arena: cannot inspect free space in " + directory;
++        return false;
++    }
++    std::string tmpl = directory;
++    if (!tmpl.empty() && tmpl.back() != '/') tmpl.push_back('/');
++    tmpl += "strata-conv-XXXXXX";
++    std::vector<char> path(tmpl.begin(), tmpl.end());
++    path.push_back('\0');
++    const int fd = ::mkstemp(path.data());
++    if (fd < 0) {
++        error = errno_text("conversation arena: mkstemp");
++        return false;
++    }
++    // Anonymous from here on: the kernel reclaims the space whether we exit
++    // cleanly or die, and nothing on the drive can go stale between restarts.
++    ::unlink(path.data());
++    if (::ftruncate(fd, (off_t) capacity) != 0) {
++        error = errno_text("conversation arena: ftruncate");
++        ::close(fd);
++        return false;
++    }
++    void* mapped = ::mmap(nullptr, capacity, PROT_READ | PROT_WRITE,
++                          MAP_SHARED | MAP_NORESERVE, fd, 0);
++    if (mapped == MAP_FAILED) {
++        error = errno_text("conversation arena: mmap");
++        ::close(fd);
++        return false;
++    }
++    std::lock_guard<std::mutex> lock(mu_);
++    // Not `close()`: that would take mu_ again. An arena is opened once, but
++    // re-opening must not leak the previous reservation.
++    if (base_) ::munmap(base_, capacity_);
++    if (fd_ >= 0) ::close(fd_);
++    fd_ = fd;
++    base_ = static_cast<uint8_t*>(mapped);
++    capacity_ = capacity;
++    bump_ = used_ = peak_ = 0;
++    free_.clear();
++    return true;
++}
++
++bool ConversationArena::open_memory(size_t capacity, std::string& error) {
++    if (capacity == 0) {
++        error = "conversation arena: zero capacity";
++        return false;
++    }
++    void* mapped = ::mmap(nullptr, capacity, PROT_READ | PROT_WRITE,
++                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
++    if (mapped == MAP_FAILED) {
++        error = errno_text("conversation arena: anonymous mmap");
++        return false;
++    }
++    std::lock_guard<std::mutex> lock(mu_);
++    if (base_) ::munmap(base_, capacity_);
++    if (fd_ >= 0) {
++        ::close(fd_);
++        fd_ = -1;
++    }
++    base_ = static_cast<uint8_t*>(mapped);
++    capacity_ = capacity;
++    bump_ = used_ = peak_ = 0;
++    free_.clear();
++    return true;
++}
++
++void ConversationArena::discard(size_t offset, size_t size) {
++    if (size == 0) return;
++#ifdef __linux__
++    if (fd_ >= 0) {
++        // Punch the range out: its pages and their pending writeback disappear,
++        // so a snapshot superseded before it was ever read back costs no write.
++        if (::fallocate(fd_, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
++                        (off_t) offset, (off_t) size) == 0) return;
++    }
++#endif
++    // Anonymous, or a punch the filesystem refused: dropping the mapping keeps
++    // the pages from lingering, but a dirty file page is already lost to the
++    // writeback queue at that point.
++    ::madvise(base_ + offset, size, MADV_DONTNEED);
++}
++
++void* ConversationArena::allocate(size_t bytes) {
++    const size_t want = round_up(bytes);
++    if (want == 0) return nullptr;
++    std::lock_guard<std::mutex> lock(mu_);
++    if (!base_ || want > capacity_) return nullptr;
++    // First fit over released carves, then a fresh one. Reusing a released
++    // carve is what keeps a long session's footprint bounded.
++    for (size_t i = 0; i < free_.size(); ++i) {
++        if (free_[i].size < want) continue;
++        const size_t offset = free_[i].offset;
++        if (free_[i].size == want) {
++            free_.erase(free_.begin() + (std::ptrdiff_t) i);
++        } else {
++            free_[i].offset += want;
++            free_[i].size -= want;
++        }
++        used_ += want;
++        if (used_ > peak_) peak_ = used_;
++        return base_ + offset;
++    }
++    if (want > capacity_ - bump_) return nullptr;
++    void* p = base_ + bump_;
++    bump_ += want;
++    used_ += want;
++    if (used_ > peak_) peak_ = used_;
++    return p;
++}
++
++void ConversationArena::release(void* p, size_t bytes) {
++    const size_t want = round_up(bytes);
++    if (!p || want == 0) return;
++    std::lock_guard<std::mutex> lock(mu_);
++    if (!base_ || want > capacity_) return;
++    const auto* q = static_cast<const uint8_t*>(p);
++    if (q < base_ || q >= base_ + capacity_) return;
++    const size_t offset = (size_t) (q - base_);
++    if (offset + want > capacity_) return;
++    discard(offset, want);
++    used_ = used_ >= want ? used_ - want : 0;
++    // Insert sorted and coalesce, so the block list stays small.
++    size_t i = 0;
++    while (i < free_.size() && free_[i].offset < offset) ++i;
++    Block merged{offset, want};
++    if (i > 0 && free_[i - 1].offset + free_[i - 1].size == merged.offset) {
++        free_[i - 1].size += merged.size;
++        merged = free_[i - 1];
++        free_.erase(free_.begin() + (std::ptrdiff_t) (i - 1));
++        --i;
++    }
++    if (i < free_.size() && merged.offset + merged.size == free_[i].offset) {
++        merged.size += free_[i].size;
++        free_.erase(free_.begin() + (std::ptrdiff_t) i);
++    }
++    free_.insert(free_.begin() + (std::ptrdiff_t) i, merged);
++}
++
++namespace {
++
++ConversationArena* g_default = nullptr;
++
++} // namespace
++
++ConversationArena* conversation_arena_default() { return g_default; }
++void conversation_arena_set_default(ConversationArena* arena) { g_default = arena; }
++
++ConversationArena& conversation_arena_instance() {
++    static ConversationArena arena;
++    return arena;
++}
++
++} // namespace strata::core
+diff --git a/src/core/conversation_arena_test.cpp b/src/core/conversation_arena_test.cpp
+new file mode 100755
+index 0000000..3be8a44
+--- /dev/null
++++ b/src/core/conversation_arena_test.cpp
+@@ -0,0 +1,250 @@
++// The conversation arena and the ConversationBuffer carve backend.
++//
++// Proves the two things the file-backed conversation cache rests on: that a
++// segment taken from the arena keeps every ConversationBuffer invariant the
++// heap path has, and that the arena hands the same carve back (never growing
++// outside its bound, never quietly falling back to the heap).
++#include "strata/core/conversation_arena.hpp"
++#include "strata/core/conversation_cache.hpp"
++
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++
++#include <stdlib.h>
++#include <sys/stat.h>
++
++using namespace strata::core;
++
++namespace {
++
++int checks = 0;
++
++void check(bool value, const char* description) {
++    ++checks;
++    if (!value) { std::fprintf(stderr, "FAIL: %s\n", description); std::exit(1); }
++}
++
++// The buffer contract conversation_cache_test pins down, run against whichever
++// backing the process arena currently installs.
++void buffer_contract(const char* backing) {
++    ConversationBuffer bytes;
++    const size_t first = ConversationBuffer::segment_bytes + 17;
++    const size_t peak = bytes.allocation_peak(first);
++    bytes.resize(first, 7);
++    check(bytes.bytes() <= peak, "segmented payload and directory fit admitted bytes");
++    uint8_t* original = nullptr;
++    bytes.visit(0, 1, [&](uint8_t* p, size_t, size_t) { original = p; return true; });
++    bytes.resize(first + 99, 9);
++    bytes.visit(0, 1, [&](uint8_t* p, size_t, size_t) {
++        check(p == original, "appending preserves existing payload addresses");
++        return true;
++    });
++    std::vector<uint8_t> tail(116);
++    check(bytes.read(tail.data(), ConversationBuffer::segment_bytes, tail.size()),
++          "read spans segment boundaries");
++    check(std::all_of(tail.begin(), tail.begin() + 17, [](auto v) { return v == 7; }) &&
++          std::all_of(tail.begin() + 17, tail.end(), [](auto v) { return v == 9; }),
++          "growth preserves prefix and initializes only suffix");
++
++    auto copy = bytes;
++    check(copy == bytes, "a deep copy compares equal");
++    bytes.resize(ConversationBuffer::segment_bytes + 10);
++    bytes.resize(first, 7);
++    bytes.resize(first + 99, 9);
++    check(bytes == copy, "equality ignores differing segmentation after rewind and regrowth");
++
++    // A copy must own its own storage: writing through one cannot be visible in
++    // the other. On the heap this is free; over a carve it is the whole reason
++    // the copy is not a shared mapping.
++    bytes.visit(0, 1, [&](uint8_t* p, size_t, size_t) { *p = 42; return true; });
++    uint8_t seen = 0;
++    copy.visit(0, 1, [&](const uint8_t* p, size_t, size_t) { seen = *p; return true; });
++    check(seen == 7, "a copy does not alias the storage it was copied from");
++
++    // Rewind then regrow, thousands of small turns: segment count stays bounded.
++    ConversationBuffer turns;
++    for (size_t n = 1; n <= 2048; ++n) {
++        const size_t p = turns.allocation_peak(n * 17);
++        turns.resize(n * 17, 7);
++        check(turns.bytes() <= p, "small append stays within the predicted allocation peak");
++    }
++    size_t segments = 0;
++    turns.visit(0, turns.size(), [&](const uint8_t*, size_t, size_t) { ++segments; return true; });
++    check(segments <= 4, "thousands of small turns do not create thousands of restore transfers");
++    std::fprintf(stderr, "  [%s] buffer contract OK (checks so far: %d)\n", backing, checks);
++}
++
++void arena_policy() {
++    ConversationArena arena;
++    std::string err;
++    check(arena.open_memory(32u << 20, err), "open the arena");
++    check(arena.enabled() && arena.capacity() == 32u << 20, "capacity is the admitted size");
++    check(arena.used() == 0, "a fresh arena holds nothing");
++
++    void* a = arena.allocate(1u << 20);
++    void* b = arena.allocate(1u << 20);
++    check(a != nullptr && b != nullptr && a != b, "distinct carves");
++    check(arena.used() == (2u << 20), "used tracks the rounded carves");
++    check((char*) b - (char*) a == (1u << 20), "carves are bump-allocated upward");
++    check(arena.peak() == (2u << 20), "the peak records the high-water mark");
++
++    // Release then re-allocate: the carve comes back rather than growing the
++    // arena, which is what bounds a long session's footprint.
++    arena.release(a, 1u << 20);
++    check(arena.used() == (1u << 20), "release returns the carve");
++    void* c = arena.allocate(1u << 20);
++    check(c == a, "the released carve is reused, not appended");
++
++    // Coalescing: two adjacent releases must satisfy one larger request.
++    arena.release(b, 1u << 20);
++    arena.release(c, 1u << 20);
++    check(arena.used() == 0, "everything returned");
++    void* big = arena.allocate(2u << 20);
++    check(big != nullptr, "adjacent released carves coalesce into one larger carve");
++    arena.release(big, 2u << 20);
++
++    // The bound is hard: a request over capacity is refused, never spilled.
++    check(arena.allocate(32u << 20) == nullptr, "a carve equal to capacity after other carves is refused");
++    check(arena.allocate(64u << 20) == nullptr, "a carve past the bound is refused");
++}
++
++// Exhaustion needs its own arena: the policy arena above always has a released
++// carve lying around, and first-fit would hand that back instead of failing.
++void arena_exhaustion() {
++    ConversationArena arena;
++    std::string err;
++    check(arena.open_memory(8u << 20, err), "open a small arena");
++    void* p = arena.allocate(8u << 20);
++    check(p != nullptr, "the arena can be filled to its bound");
++    check(arena.allocate(4096) == nullptr, "an exhausted arena refuses rather than overruns");
++    check(arena.allocate(8u << 20) == nullptr, "an oversized carve is refused");
++    arena.release(p, 8u << 20);
++    check(arena.used() == 0, "used returns to zero");
++    check(arena.allocate(8u << 20) == p, "the whole arena comes back as one carve");
++}
++
++// The file path, end to end: carve, write through the buffer, read it back,
++// return it. The backing file is unlinked, so this also proves nothing depends
++// on a path still existing.
++void file_backing(const std::string& dir) {
++    ConversationArena arena;
++    std::string err;
++    check(arena.open_file(dir, 64u << 20, err), "open a file-backed arena");
++    check(arena.enabled(), "a file-backed arena is enabled");
++
++    // Two arenas must not share the file's pages: the second open is a separate
++    // unlinked file, not a re-open of the first.
++    ConversationArena second;
++    check(second.open_file(dir, 16u << 20, err), "a second file-backed arena opens alongside");
++    void* p1 = arena.allocate(1u << 20);
++    void* p2 = second.allocate(1u << 20);
++    check(p1 != nullptr && p2 != nullptr && p1 != p2, "separate arenas hand out separate carves");
++    second.release(p2, 1u << 20);
++    arena.release(p1, 1u << 20);
++
++    check(second.open_file("/nonexistent-strata-dir-xyz", 4096, err) == false,
++          "an unusable directory is refused, not silently substituted");
++    check(!err.empty(), "the refusal carries an error");
++    check(second.open_file(dir, (size_t) 1 << 60, err) == false,
++          "an arena larger than the free space is refused");
++    check(err.find("free") != std::string::npos, "the refusal names the free-space shortfall");
++    check(second.enabled(), "a refused open leaves the previous mapping intact");
++
++    conversation_arena_set_default(&arena);
++    buffer_contract("file");
++    check(arena.peak() >= ConversationBuffer::segment_bytes,
++          "the buffer carved from the file-backed arena");
++    conversation_arena_set_default(nullptr);
++    arena.close();
++    check(!arena.enabled(), "close releases the mapping");
++}
++
++// A full arena must not become a failed capture. The overflow segment gets an
++// ordinary heap carve, so an image that does not fit the arena still parks - the
++// same behaviour as an installation that never passed --conversation-cache-file.
++void arena_overflow_falls_back() {
++    const size_t segment = ConversationBuffer::segment_bytes;
++    ConversationArena arena;
++    std::string err;
++    check(free_disk_bytes("/") .has_value(), "the disk probe reads a real filesystem");
++    check(!free_disk_bytes("/nonexistent-strata-dir-xyz").has_value(),
++          "an unreadable path reports unknown, not zero");
++    check(arena.open_memory(segment + (4u << 20), err), "open an arena smaller than the buffer");
++    conversation_arena_set_default(&arena);
++    {
++        ConversationBuffer bytes;
++        bytes.resize(2 * segment, 5);
++        check(bytes.size() == 2 * segment, "a buffer larger than the arena still allocates");
++        std::vector<uint8_t> all(2 * segment);
++        check(bytes.read(all.data(), 0, all.size()), "the overflow buffer is readable");
++        check(std::all_of(all.begin(), all.end(), [](auto v) { return v == 5; }),
++              "a segment that did not fit the arena still holds its data");
++        check(arena.used() == segment, "the segment that fit was carved from the arena");
++        check(arena.peak() == segment, "the overflow did not quietly overrun the carve");
++    }
++    check(arena.used() == 0, "the overflow returns the arena carve");
++    conversation_arena_set_default(nullptr);
++}
++
++} // namespace
++
++int main() {
++    // The heap path stays the default: without an installed arena the buffer
++    // must behave exactly as it always has.
++    check(conversation_arena_default() == nullptr, "no arena is installed by default");
++    buffer_contract("heap");
++    arena_policy();
++    arena_exhaustion();
++    arena_overflow_falls_back();
++
++    // The same contract over carved anonymous memory.
++    {
++        ConversationArena arena;
++        std::string err;
++        check(arena.open_memory(256u << 20, err), "open a memory arena for the buffer");
++        conversation_arena_set_default(&arena);
++        buffer_contract("arena");
++        // The contract's buffers are local and already destroyed, so used() is
++        // legitimately back to zero; the high-water mark is what proves the
++        // storage really came from the arena rather than the heap.
++        check(arena.peak() >= ConversationBuffer::segment_bytes,
++              "the buffer really carved from the arena");
++        check(arena.peak() > arena.used(), "the peak records storage already returned");
++        // Dropping a buffer must return its carve: a leak would shrink the arena
++        // for the rest of the process's life.
++        {
++            ConversationBuffer scratch;
++            scratch.resize(4u << 20, 3);
++        }
++        const size_t after = arena.used();
++        {
++            ConversationBuffer scratch;
++            scratch.resize(4u << 20, 3);
++        }
++        check(arena.used() == after, "a destroyed buffer returns its carve exactly");
++        conversation_arena_set_default(nullptr);
++    }
++
++    // And over a file on the same fast storage the server will use.
++    const char* base = std::getenv("STRATA_ARENA_TEST_DIR");
++    std::string dir;
++    if (base && *base) {
++        dir = base;
++    } else {
++        char tmpl[] = "/tmp/strata-arena-test-XXXXXX";
++        if (char* made = ::mkdtemp(tmpl)) dir = made;
++    }
++    if (dir.empty()) {
++        std::fprintf(stderr, "SKIP: no temporary directory\n");
++        return 77;
++    }
++    file_backing(dir);
++    std::fprintf(stderr, "  file backing OK in %s\n", dir.c_str());
++
++    std::printf("conversation_arena_test: %d checks passed\n", checks);
++    return 0;
++}
+diff --git a/src/program/generate.cpp b/src/program/generate.cpp
+index a7c77d0..7a230d9 100644
+--- a/src/program/generate.cpp
++++ b/src/program/generate.cpp
+@@ -18,6 +18,7 @@
+ #include "strata/core/expert_cache.hpp"
+ #include "strata/core/conversation_snapshot.hpp"
+ #include "strata/core/conversation_memory.hpp"
++#include "strata/core/conversation_arena.hpp"
+ #include "strata/core/coupled_draft.hpp"
+ #include "strata/core/expert_source.hpp"
+ #include "strata/core/pinned.hpp"
+@@ -405,6 +406,9 @@ struct Options {
+     int64_t conversation_cache_mib = 0; // opt-in host RAM for independent conversations
+     int conversation_cache_slots = 4;
+     int64_t conversation_cache_min_free_mib = 2560;
++    /// --serve: park conversations in one sparse file arena in this directory instead of host RAM. The images
++    /// become page cache on fast NVMe, so parking one never evicts a resident expert (see ConversationArena).
++    std::string conversation_cache_file;
+     /// --serve: also keep a checkpoint every N freshly read prompt tokens (0 = only at the last turn boundary)
+     int64_t prompt_cache_every = 16384;
+     /// --serve: a prompt read from token 0 is also checkpointed at its first turn boundary - the end of the system
+@@ -515,6 +519,9 @@ void usage() {
+                  "  --conversation-cache-mib N  --serve: RAM budget for parked conversations (default 0 = off)\n"
+                  "  --conversation-cache-slots N  --serve: at most N parked conversations (default 4)\n"
+                  "  --conversation-cache-min-free-mib N  --serve: physical RAM floor when parking (default 2560)\n"
++                 "  --conversation-cache-file DIR  --serve: park conversations in one sparse file arena in DIR\n"
++                 "                       (fast NVMe) instead of host RAM, so expert weights stay resident; needs\n"
++                 "                       --conversation-cache-mib, and the floor then applies to free disk\n"
+                  "  --prompt-cache-every N  --serve: also checkpoint every N fresh prompt tokens (default 16384, 0 = off)\n"
+                  "  --turn-token ID      --serve: the token that opens a chat turn (default 248045, <|im_start|>)\n"
+                  "  --short-read N       --serve: read at most N fresh text tokens through the decode windows instead\n"
+@@ -1231,6 +1238,7 @@ int main(int argc, char** argv) {
+         else if (a == "--serve") o.serve = true;
+         else if (a == "--vision") o.vision = true;
+         else if (a == "--prompt-cache") o.prompt_cache = std::max(0, std::atoi(next("--prompt-cache")));
++        else if (a == "--conversation-cache-file") o.conversation_cache_file = next("--conversation-cache-file");
+         else if (a == "--conversation-cache-mib" || a == "--conversation-cache-slots" ||
+                  a == "--conversation-cache-min-free-mib") {
+             const std::string value = next(a.c_str());
+@@ -1350,6 +1358,9 @@ int main(int argc, char** argv) {
+     if (o.serve && o.conversation_cache_mib > 0 && (o.prompt_cache == 0 || o.conversation_cache_slots == 0))
+         std::fprintf(stderr, "strata serve: warning: conversation caching is disabled by %s\n",
+                      o.prompt_cache == 0 ? "--prompt-cache 0" : "--conversation-cache-slots 0");
++    if (!o.conversation_cache_file.empty() && (!o.serve || o.conversation_cache_mib == 0))
++        std::fprintf(stderr, "strata serve: warning: --conversation-cache-file has no effect without --serve and "
++                     "--conversation-cache-mib > 0\n");
+     if (o.conversation_cache_mib > 0 && o.conversation_cache_slots > 0 && o.prompt_cache > 0 && !o.layer_split.empty()) {
+         std::fprintf(stderr, "strata serve: conversation parking does not yet support --layer-split; disable parking with --conversation-cache-mib 0\n");
+         return 2;
+@@ -4558,11 +4569,33 @@ int main(int argc, char** argv) {
+         std::vector<ConvCheckpoint> checks;
+         uint64_t check_clock = 0;   // the checkpoints' LRU clock; creation and every use advance it
+         bool cvec_cached = true;   // the control vector's state the live session and the checkpoints were read with
++        // Where a parked image's bytes come from. Host RAM by default; with --conversation-cache-file they are
++        // carved from one sparse file arena on fast NVMe instead, which is what lets parking a 256K conversation
++        // leave the resident experts alone. The capacity is the parked budget plus the one image that is in
++        // flight while it is captured or restored, so a capture never has to spill back into RAM.
++        strata::core::ConversationArena conv_arena;
++        if (!o.conversation_cache_file.empty() && o.prompt_cache > 0 && o.conversation_cache_mib > 0) {
++            const size_t budget = (size_t) o.conversation_cache_mib * 1024 * 1024;
++            const size_t capacity = budget + std::max<size_t>(1ull << 30, budget / 4);
++            std::string arena_error;
++            if (!conv_arena.open_file(o.conversation_cache_file, capacity, arena_error)) {
++                std::fprintf(stderr, "strata serve: conversation cache: %s\n"
++                             "strata serve: conversation cache: parking stays on host RAM\n",
++                             arena_error.c_str());
++            } else {
++                strata::core::conversation_arena_set_default(&conv_arena);
++                std::fprintf(stderr, "strata serve: conversation cache: file arena in %s, capacity=%zu MiB "
++                             "(parked budget %lld MiB plus one in-flight image); snapshots park on disk\n",
++                             o.conversation_cache_file.c_str(), capacity >> 20,
++                             (long long) o.conversation_cache_mib);
++            }
++        }
+         strata::core::ConversationCache conversations(
+             o.prompt_cache > 0 ? (size_t) o.conversation_cache_mib * 1024 * 1024 : 0,
+             (size_t) o.conversation_cache_slots);
+         // Save only on a switch/rewind, not on each continuing request. No graph
+-        // addresses change: all parked images live in ordinary host vectors.
++        // addresses change: a parked image owns its bytes outright - ordinary host
++        // vectors, or carves of the file arena when --conversation-cache-file is in.
+         auto park_current = [&](size_t held) -> bool {
+             if (!conversations.enabled() || !live_ok || live.empty()) return true;
+             const strata::core::ConversationView view{live, live_imgs, checks, cvec_cached};
+@@ -4600,9 +4633,15 @@ int main(int argc, char** argv) {
+             try {
+                 const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024;
+                 const size_t additional = estimate - reuse.bytes();
+-                if (!strata::core::conversation_memory_admit(strata::core::conversation_available_memory(),
+-                        additional, floor)) {
+-                    std::fprintf(stderr, "strata serve: conversation cache: skip parking (physical RAM admission; need %zu MiB plus %lld MiB floor, or telemetry unavailable)\n",
++                // Where the bytes are about to land decides what has to have room. On the default path that is
++                // free physical RAM; in the file arena it is free disk, and the RAM probe is skipped outright -
++                // the entire point of the arena is that parking one conversation asks RAM for nothing at all.
++                const auto room = conv_arena.enabled()
++                    ? strata::core::free_disk_bytes(o.conversation_cache_file)
++                    : strata::core::conversation_available_memory();
++                if (!strata::core::conversation_memory_admit(room, additional, floor)) {
++                    std::fprintf(stderr, "strata serve: conversation cache: skip parking (%s; need %zu MiB plus %lld MiB floor, or telemetry unavailable)\n",
++                                 conv_arena.enabled() ? "free disk below the arena floor" : "physical RAM admission",
+                                  additional >> 20, (long long) o.conversation_cache_min_free_mib);
+                     return true;
+                 }
+@@ -4610,8 +4649,11 @@ int main(int argc, char** argv) {
+                 size_t reused_bytes = 0;
+                 if (!strata::core::conversation_snapshot_save(image, view, ss, g, mtp.kv_state(), err,
+                         std::move(reuse), &reused_bytes)) return false;
+-                if (!strata::core::conversation_memory_admit(strata::core::conversation_available_memory(), 0, floor)) {
+-                    std::fprintf(stderr, "strata serve: conversation cache: skip parking (physical RAM floor after capture, or telemetry unavailable)\n");
++                if (!strata::core::conversation_memory_admit(
++                        conv_arena.enabled() ? strata::core::free_disk_bytes(o.conversation_cache_file)
++                                             : strata::core::conversation_available_memory(), 0, floor)) {
++                    std::fprintf(stderr, "strata serve: conversation cache: skip parking (%s after capture, or telemetry unavailable)\n",
++                                 conv_arena.enabled() ? "free disk floor" : "physical RAM floor");
+                     return true;
+                 }
+                 const size_t snapshot_bytes = image.bytes();
+@@ -4986,7 +5028,7 @@ int main(int argc, char** argv) {
+                         "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d "
+                         "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
+                         "spec_min_p=%.2f conversation_cache_mib=%lld conversation_cache_slots=%d "
+-                        "conversation_cache_min_free_mib=%lld engine=" STRATA_VERSION "\n",
++                        "conversation_cache_min_free_mib=%lld conversation_cache_file=%s engine=" STRATA_VERSION "\n",
+                         (long long) o.max_context, o.kv.c_str(),
+                         (long long) (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1
+                                          ? ss.qsa_states[ss.qsa_primary()].n_slots * 4 : 0),
+@@ -4997,7 +5039,8 @@ int main(int argc, char** argv) {
+                         (long long) ((o.mmap_experts ? src.resident_bytes() : strata::kernels::cpu::expert_layout().total) >> 20),
+                         pool.workers(), o.pcie_frac,
+                         o.spec_min_p, (long long) o.conversation_cache_mib, o.conversation_cache_slots,
+-                        (long long) o.conversation_cache_min_free_mib);
++                        (long long) o.conversation_cache_min_free_mib,
++                        o.conversation_cache_file.empty() ? "(host RAM)" : o.conversation_cache_file.c_str());
+         }
+         // issue #29: a request whose heartbeat (tokens, prompt chunks, verify windows) stops for this long is stuck on
+         // a flag nobody will raise - end the engine with where it was, so the server starts it again instead of the

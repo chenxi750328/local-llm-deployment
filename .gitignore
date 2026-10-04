@@ -1,0 +1,25 @@
+# 运行期产物与本地残留
+*.log
+*.tmp
+*.bak
+*.orig
+*.rej
+__pycache__/
+.pytest_cache/
+.vscode/
+.idea/
+
+# 引擎实验残留（不属于本仓交付物）
+strata-*.json
+vramcache-*.json
+vt-*.json
+
+# 绝不入仓
+.env
+.env.*
+!.env.example
+*credentials*
+*.pem
+*.key
+token
+token.txt
