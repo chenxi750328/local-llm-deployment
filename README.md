@@ -56,3 +56,7 @@ scripts/      strata 时代的探测/压测脚本（历史）
 **Strata 引擎已于 2026-11-18 退役**（裁决 TSK-DEC-20261176，选项 B），此后本机改为
 llama.cpp 双后端（QW27:8093 / QW35B:8123）。`docs/`、`patches/`、`scripts/` 中的 strata
 内容仅作历史保留，不再维护。
+
+## License
+
+This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.
